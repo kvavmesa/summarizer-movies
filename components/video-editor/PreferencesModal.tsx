@@ -40,13 +40,23 @@ export default function PreferencesModal({ isOpen, onClose }: PreferencesModalPr
     setMounted(true);
   }, []);
 
+  // Sync local input fields when context hydrates from localStorage or modal opens
+  useEffect(() => {
+    if (isOpen) {
+      setElevenLabsInput(elevenLabsApiKey);
+      setGeminiInput(geminiApiKey);
+      setGladiaInput(gladiaApiKey);
+      setPexelsInput(pexelsApiKey);
+    }
+  }, [isOpen, elevenLabsApiKey, geminiApiKey, gladiaApiKey, pexelsApiKey]);
+
   if (!isOpen || !mounted) return null;
 
   const handleSaveConfig = () => {
-    setElevenLabsApiKey(elevenLabsInput);
-    setGeminiApiKey(geminiInput);
-    setGladiaApiKey(gladiaInput);
-    setPexelsApiKey(pexelsInput);
+    setElevenLabsApiKey(elevenLabsInput.trim());
+    setGeminiApiKey(geminiInput.trim());
+    setGladiaApiKey(gladiaInput.trim());
+    setPexelsApiKey(pexelsInput.trim());
     setStatusMsg({ type: 'success', text: 'Settings saved successfully!' });
     setTimeout(() => setStatusMsg({ type: '', text: '' }), 3000);
   };

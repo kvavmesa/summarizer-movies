@@ -1,6 +1,115 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import { Schema, SchemaType } from '@google/generative-ai';
 import { checkCreditsAndSubscription, deductCredits } from '@/lib/auth-guard';
+import { generateJsonWithGeminiFailover, resolveApiKey } from '@/lib/gemini';
+
+const CHUNK_SIZE = 30;
+const MIN_SPLIT_SIZE = 10;
+const CONCURRENCY = 2;
+
+const TRANSLATE_SYSTEM_INSTRUCTION = `You are an expert translator translating subtitles to Khmer.
+CRITICAL ABSOLUTE RULES:
+1. Your output MUST be a valid JSON array matching the schema, keeping every "id" exact and unmodified.
+2. However, the VALUES of the 'text' fields MUST ONLY contain Khmer characters, punctuation, and numbers.
+3. ZERO foreign characters are allowed in the translated text. NO Thai (ก-ฮ), NO Chinese (汉字), and NO English letters (A-Z, a-z).
+4. If a word is a name (e.g., Chen Feng, Susan, Fan Jianguo) or untranslatable, you MUST TRANSLITERATE it using the Khmer alphabet (e.g., 'Susan' -> 'ស៊ូសាន', 'Chen Feng' -> 'ឆិនហ្វឹង', 'Fan Jianguo' -> 'ហ្វានចៀនគួ').`;
+
+const TRANSLATE_RESPONSE_SCHEMA: Schema = {
+  type: SchemaType.ARRAY,
+  items: {
+    type: SchemaType.OBJECT,
+    properties: {
+      id: { type: SchemaType.STRING },
+      text: { type: SchemaType.STRING },
+    },
+    required: ['id', 'text'],
+  },
+};
+
+type CompactSubInput = {
+  id: string;
+  dur: number;
+  text: string;
+};
+
+type TranslatedPair = {
+  id: string;
+  text: string;
+};
+
+async function translateChunk(
+  apiKey: string,
+  items: CompactSubInput[],
+  chunkLabel: string
+): Promise<Map<string, string>> {
+  const prompt = `Translate the following ${items.length} subtitles into Khmer (Cambodian) language for film/movie character dubbing with EXACT LIP-SYNC TIMING.
+
+STRICT REQUIREMENTS:
+1. Target Language: Khmer ONLY. All subtitle text values MUST be in the Khmer script (អក្សរខ្មែរ).
+2. NO FOREIGN CHARACTERS IN TEXT: Do not leave any Thai, Chinese, or English letters in the subtitle translation. Translate everything! For example, "我们知道错了" MUST be translated to "ពួកយើងដឹងខុសហើយ".
+3. TRANSLITERATE NAMES: All character names (e.g., Chen Feng, Susan, Fan Jianguo, Gu Yufei) MUST be sounded out in Khmer script (e.g. ឆិនហ្វឹង, ស៊ូសាន, ហ្វានចៀនគួ, គូយូហ្វី). DO NOT leave them in English.
+4. QUALITY: Translate naturally and fluently into conversational Khmer. Avoid literal word-for-word translations that sound robotic. Use appropriate Khmer idioms or slang where it fits the context.
+5. STRICT MOUTH & LIP-SYNC DURATION MATCHING (CRITICAL):
+   - Each subtitle has "dur" = speaking slot duration in seconds.
+   - In spoken Khmer, a speaker speaks approximately 2.5 to 3 syllables/words per second.
+   - For SHORT slots (< 2.0s): Limit your translation to 3 - 5 words max! (e.g. "មិនអាចទេ!", "ពាក់វាទៅ!", "ប្រញាប់ឡើង!"). DO NOT write long explanations when the character only opens their mouth for 1-2 seconds!
+   - For MEDIUM slots (2.0s - 4.5s): Translate with 6 - 12 words so the voice finishes right as the character closes their mouth.
+   - For LONG slots (> 5.0s): Translate with 15 - 25 words with natural conversational phrasing so the character does not move their mouth in silence.
+6. STRUCTURE: Return a JSON array of objects containing only "id" (unchanged) and translated "text", one per input subtitle in the exact same order.
+
+Subtitles to translate:
+${JSON.stringify(items)}`;
+
+  try {
+    const translatedPairs = await generateJsonWithGeminiFailover<TranslatedPair[]>(
+      apiKey,
+      prompt,
+      {
+        systemInstruction: TRANSLATE_SYSTEM_INSTRUCTION,
+        generationConfig: {
+          responseMimeType: 'application/json',
+          responseSchema: TRANSLATE_RESPONSE_SCHEMA,
+          maxOutputTokens: 8192,
+        },
+      },
+      'array',
+      `Gemini Translate ${chunkLabel}`,
+      2,
+      35000
+    );
+
+    if (!Array.isArray(translatedPairs)) {
+      throw new Error('Gemini did not return a JSON array.');
+    }
+
+    const resultMap = new Map<string, string>();
+    translatedPairs.forEach((pair, idx) => {
+      if (!pair || typeof pair !== 'object') return;
+      const cleanText = String(pair.text ?? '')
+        .replace(/[\u0E00-\u0E7F]/g, '') // Enforce zero Thai script leakage
+        .trim();
+      const targetId =
+        pair.id !== undefined && pair.id !== null && String(pair.id).trim() !== ''
+          ? String(pair.id)
+          : items[idx]?.id;
+      if (targetId && cleanText) {
+        resultMap.set(targetId, cleanText);
+      }
+    });
+
+    return resultMap;
+  } catch (err) {
+    // Bisect oversized chunks if a dense batch hits model JSON/token limits
+    if (items.length > MIN_SPLIT_SIZE) {
+      const mid = Math.ceil(items.length / 2);
+      console.warn(`[Gemini Translate ${chunkLabel}] Splitting failed chunk (${items.length} items) into halves...`);
+      const leftMap = await translateChunk(apiKey, items.slice(0, mid), `${chunkLabel}a`);
+      const rightMap = await translateChunk(apiKey, items.slice(mid), `${chunkLabel}b`);
+      return new Map([...leftMap, ...rightMap]);
+    }
+    throw err;
+  }
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -10,124 +119,69 @@ export async function POST(req: NextRequest) {
     }
 
     const { subtitles, geminiApiKey } = await req.json();
+    const resolvedGeminiKey = resolveApiKey(geminiApiKey, process.env.GEMINI_API_KEY);
 
-    if (!geminiApiKey) {
-      return NextResponse.json({ success: false, error: 'Gemini API Key is required. Please set it in Settings.' }, { status: 400 });
+    if (!resolvedGeminiKey) {
+      return NextResponse.json(
+        { success: false, error: 'Gemini API Key is required. Please set it in Settings or .env.' },
+        { status: 400 }
+      );
     }
 
     if (!subtitles || !Array.isArray(subtitles)) {
       return NextResponse.json({ success: false, error: 'Invalid subtitles format' }, { status: 400 });
     }
 
-    const genAI = new GoogleGenerativeAI(geminiApiKey);
-    const systemInstruction = `You are an expert translator translating subtitles to Khmer.
-CRITICAL ABSOLUTE RULES:
-1. Your output MUST be a valid JSON array. The JSON keys ("id", "text", etc.) MUST remain in English.
-2. However, the VALUES of the 'text' fields MUST ONLY contain Khmer characters, punctuation, and numbers.
-3. ZERO foreign characters are allowed in the translated text. NO Thai (ก-ฮ), NO Chinese (汉字), and NO English letters (A-Z, a-z).
-4. If a word is a name (e.g., Chen Feng, Susan, Fan Jianguo) or untranslatable, you MUST TRANSLITERATE it using the Khmer alphabet (e.g., 'Susan' -> 'ស៊ូសាន', 'Chen Feng' -> 'ឆិនហ្វឹង', 'Fan Jianguo' -> 'ហ្វានចៀនគួ').`;
-    const model = genAI.getGenerativeModel({ 
-      model: "gemini-3.5-flash",
-      systemInstruction,
-      generationConfig: {
-        responseMimeType: "application/json",
-      }
-    });
+    if (subtitles.length === 0) {
+      return NextResponse.json({ success: true, subtitles: [] });
+    }
+
+    const normalizedForHash = subtitles.map((s: any) => ({
+      id: s.id,
+      start: s.start,
+      end: s.end,
+      text: s.text,
+    }));
 
     const { generateHash, getCachedData, setCachedData } = await import('@/lib/cache');
-    const inputHash = generateHash(JSON.stringify(subtitles) + '_translate_v10'); // updated to v10 for JSON fix
+    const inputHash = generateHash(JSON.stringify(normalizedForHash) + '_translate_v14_lipsync');
     const cachedSubtitles = await getCachedData(inputHash);
 
     if (cachedSubtitles) {
       return NextResponse.json({ success: true, subtitles: cachedSubtitles, cached: true });
     }
 
-    const prompt = `Translate the following subtitles into Khmer (Cambodian) language.
+    const compactInputs: CompactSubInput[] = subtitles.map((sub: any, idx: number) => ({
+      id: String(idx),
+      dur: Number(Math.max(0.1, Number(sub.end || 0) - Number(sub.start || 0)).toFixed(2)),
+      text: String(sub.text || ''),
+    }));
 
-STRICT REQUIREMENTS:
-1. Target Language: Khmer ONLY. All subtitle text values MUST be in the Khmer script (អក្សរខ្មែរ).
-2. NO FOREIGN CHARACTERS IN TEXT: Do not leave any Thai, Chinese, or English letters in the subtitle translation. Translate everything! For example, "我们知道错了" MUST be translated to "ពួកយើងដឹងខុសហើយ".
-3. TRANSLITERATE NAMES: All character names (e.g., Chen Feng, Susan, Fan Jianguo, Gu Yufei) MUST be sounded out in Khmer script (e.g. ឆិនហ្វឹង, ស៊ូសាន, ហ្វានចៀនគួ, គូយូហ្វី). DO NOT leave them in English.
-4. QUALITY: Translate naturally and fluently into conversational Khmer. Avoid literal word-for-word translations that sound robotic. Use appropriate Khmer idioms or slang where it fits the context.
-5. STRUCTURE: Keep the exact JSON array structure, only modifying the 'text' field.
+    const chunks: CompactSubInput[][] = [];
+    for (let i = 0; i < compactInputs.length; i += CHUNK_SIZE) {
+      chunks.push(compactInputs.slice(i, i + CHUNK_SIZE));
+    }
 
-Subtitles to translate:
-${JSON.stringify(subtitles)}
-    `;
-
-    let result;
-    let retries = 3; 
-    let delay = 1000;
-    
-    // Attempt with 3.5-flash first, then fallback to 3.5-flash-lite
-    let currentModelName = "gemini-3.5-flash";
-
-    for (let i = 0; i < retries; i++) {
-      try {
-        const model = genAI.getGenerativeModel({ 
-          model: currentModelName,
-          systemInstruction,
-          generationConfig: {
-            responseMimeType: "application/json",
-          }
-        });
-        result = await model.generateContent(prompt);
-        break;
-      } catch (e: any) {
-        // Fallback to lite if flash hits limits (429) or is unavailable (503)
-        const isNetworkError = e.message && e.message.includes('fetch failed');
-        if ((e.status === 503 || e.status === 429 || e.status === 404 || isNetworkError) && i < retries - 1) {
-          console.warn(`Gemini API Error on ${currentModelName} (Attempt ${i + 1}/${retries}): ${e.message}`);
-          
-          if (e.status === 429 || e.status === 503 || e.status === 404) {
-             currentModelName = "gemini-3.5-flash-lite"; // Switch to lite model on quota limit, high demand, or not found
-             delay = 2000; // Wait a bit longer
-          }
-          
-          await new Promise(resolve => setTimeout(resolve, delay));
-          delay *= 2;
-        } else {
-          if (e.status === 404) {
-            let errorMsg = '';
-            try {
-              const listRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${geminiApiKey}`);
-              const listData = await listRes.json();
-              const availableModels = listData.models ? listData.models.map((m: any) => m.name.replace('models/', '')).join(', ') : 'None found';
-              errorMsg = `Model not found. Your API Key supports these models: ${availableModels}`;
-            } catch (fetchErr) {
-              errorMsg = `Model not found and failed to fetch model list. Please ensure your API key is from Google AI Studio (aistudio.google.com).`;
-            }
-            throw new Error(errorMsg);
-          }
-          throw e;
-        }
+    const mergedTranslations = new Map<string, string>();
+    for (let i = 0; i < chunks.length; i += CONCURRENCY) {
+      const batch = chunks.slice(i, i + CONCURRENCY);
+      const batchMaps = await Promise.all(
+        batch.map((chunk, offset) =>
+          translateChunk(resolvedGeminiKey, chunk, `chunk ${i + offset + 1}/${chunks.length}`)
+        )
+      );
+      for (const m of batchMaps) {
+        m.forEach((val, key) => mergedTranslations.set(key, val));
       }
     }
 
-    if (!result) {
-        throw new Error("Failed to generate content after retries");
-    }
-
-    const response = await result.response;
-    let text = response.text().trim();
-    
-    // Strip any stray Thai characters from the raw response to forcefully enforce the rule
-    text = text.replace(/[\u0E00-\u0E7F]/g, '');
-    
-    // Remove markdown code blocks if Gemini returns them
-    if (text.startsWith('```json')) {
-      text = text.replace(/^```json\n/, '').replace(/\n```$/, '');
-    } else if (text.startsWith('```')) {
-      text = text.replace(/^```\n/, '').replace(/\n```$/, '');
-    }
-    
-    let translatedSubtitles;
-    try {
-      translatedSubtitles = JSON.parse(text);
-    } catch (parseError) {
-      console.error("Failed to parse JSON from Gemini. Raw output:", text);
-      throw new Error("Gemini returned invalid JSON format.");
-    }
+    const translatedSubtitles = subtitles.map((orig: any, idx: number) => {
+      const translatedText = mergedTranslations.get(String(idx));
+      return {
+        ...orig,
+        text: translatedText || orig.text,
+      };
+    });
 
     await setCachedData(inputHash, translatedSubtitles);
 
@@ -136,9 +190,8 @@ ${JSON.stringify(subtitles)}
     }
 
     return NextResponse.json({ success: true, subtitles: translatedSubtitles });
-
   } catch (error: any) {
     console.error('Translate API Error:', error);
-    return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
+    return NextResponse.json({ success: false, error: error.message || 'Internal Server Error' }, { status: 500 });
   }
 }

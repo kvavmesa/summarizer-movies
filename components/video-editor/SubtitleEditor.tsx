@@ -1,18 +1,21 @@
 import { useState } from 'react';
-import { Upload, Download, Copy, ClipboardPaste, Headphones, Languages, Mic, Play, Trash2, Loader2, Palette, Type, Sparkles } from 'lucide-react';
+import { Upload, Download, Copy, ClipboardPaste, Headphones, Languages, Mic, Play, Trash2, Loader2, Palette, Type, Sparkles, Wand2 } from 'lucide-react';
 import { useVideoEditor } from '@/lib/VideoEditorContext';
+import PasteScriptModal from './PasteScriptModal';
 
 export default function SubtitleEditor() {
-  const { 
-    subtitles, updateSubtitle, addSubtitle, removeSubtitle, 
+  const {
+    subtitles, updateSubtitle, addSubtitle, removeSubtitle,
     videos, selectedVideoIds, activeVideoId, updateVideo,
-    subtitleStyle, setSubtitleStyle, durations, globalVoice, 
-    coverWatermark, setCoverWatermark, 
+    subtitleStyle, setSubtitleStyle, durations, globalVoice,
+    coverWatermark, setCoverWatermark,
     animatedSubtitles, setAnimatedSubtitles,
     elevenLabsApiKey, geminiApiKey, gladiaApiKey, clonedVoices
   } = useVideoEditor();
   const [isProcessing, setIsProcessing] = useState(false);
   const [statusText, setStatusText] = useState('');
+  const [isPasteModalOpen, setIsPasteModalOpen] = useState(false);
+  const [pastedClipboardText, setPastedClipboardText] = useState('');
 
   const handleHighlight = async () => {
     if (subtitles.length === 0) return alert("Please transcribe the video first.");
@@ -32,7 +35,7 @@ export default function SubtitleEditor() {
       if (!data.success) throw new Error(data.error);
 
       const { start, end, reason } = data.highlight;
-      
+
       // Ensure start and end are valid numbers
       if (typeof start === 'number' && typeof end === 'number') {
         updateVideo(activeVideoId, { trimStart: start, trimEnd: end });
@@ -43,7 +46,7 @@ export default function SubtitleEditor() {
 
     } catch (error: any) {
       console.error(error);
-      alert(`Error: ${error.message}\n\nMake sure GEMINI_API_KEY is set in Settings.`);
+      alert(`បរាជ័យក្នុងការស្វែងរក Viral Hook:\n${error.message}`);
     } finally {
       setIsProcessing(false);
       setStatusText('');
@@ -51,7 +54,7 @@ export default function SubtitleEditor() {
   };
 
   const handleTextChange = (id: string, text: string) => {
-    updateSubtitle(id, { text });
+    updateSubtitle(id, { text, audioUrl: undefined, audioDuration: undefined });
   };
 
   const handleVoiceChange = (id: string, voice: string) => {
@@ -76,7 +79,7 @@ export default function SubtitleEditor() {
       for (let i = 0; i < playlist.length; i++) {
         const video = playlist[i];
         setStatusText(`Transcribing ${video.name} (${i + 1}/${playlist.length})...`);
-        
+
         let targetVideoBlob: Blob;
         if (video.file) {
           targetVideoBlob = video.file;
@@ -96,24 +99,26 @@ export default function SubtitleEditor() {
               contentType: targetVideoBlob.type || 'video/mp4'
             })
           });
-          
+
           if (presignRes.ok) {
             const presignData = await presignRes.json();
-            setStatusText(`Uploading ${video.name} to Cloud Storage...`);
-            const uploadRes = await fetch(presignData.url, {
-              method: 'PUT',
-              body: targetVideoBlob,
-              headers: { 'Content-Type': targetVideoBlob.type || 'video/mp4' }
-            });
-            
-            if (uploadRes.ok) {
-              uploadedVideoUrl = presignData.publicUrl;
-            } else {
-              console.warn("Direct upload failed, falling back to local upload.");
+            if (presignData.success && presignData.url) {
+              setStatusText(`Uploading ${video.name} to Cloud Storage...`);
+              const uploadRes = await fetch(presignData.url, {
+                method: 'PUT',
+                body: targetVideoBlob,
+                headers: { 'Content-Type': targetVideoBlob.type || 'video/mp4' }
+              });
+
+              if (uploadRes.ok) {
+                uploadedVideoUrl = presignData.publicUrl;
+              } else {
+                console.warn("Direct upload failed, falling back to local upload.");
+              }
             }
           }
-        } catch (e) {
-          console.warn("Could not get presigned URL, falling back to direct API upload.", e);
+        } catch (e: any) {
+          console.log("S3 not configured or presign failed. Falling back to direct API upload.");
         }
 
         setStatusText(`Transcribing ${video.name} (${i + 1}/${playlist.length})...`);
@@ -138,7 +143,7 @@ export default function SubtitleEditor() {
         } catch (e) {
           throw new Error(`Transcribe API Error (Not JSON): ${transcribeText.substring(0, 100)}...`);
         }
-        
+
         if (!transcribeData.success) {
           throw new Error(transcribeData.error);
         }
@@ -150,7 +155,7 @@ export default function SubtitleEditor() {
         }));
 
         allSubtitles.push(...shiftedSubs);
-        
+
         // Use durations from context if available. Fallback to 0 (which might cause overlap if metadata wasn't loaded)
         // Usually, the video metadata should be loaded by the time they click transcribe.
         const vDur = durations[video.id] || 0;
@@ -172,7 +177,7 @@ export default function SubtitleEditor() {
 
   const handleTranslate = async () => {
     if (subtitles.length === 0) return;
-    
+
     setIsProcessing(true);
     setStatusText('Translating via Gemini...');
 
@@ -193,22 +198,72 @@ export default function SubtitleEditor() {
 
     } catch (error: any) {
       console.error(error);
-      alert(`Error: ${error.message}\n\nMake sure GEMINI_API_KEY is set in .env.local`);
+      alert(`បរាជ័យក្នុងការបកប្រែ (Translate Failed):\n${error.message}`);
     } finally {
       setIsProcessing(false);
       setStatusText('');
     }
   };
 
+  const handleAutoFitAll = () => {
+    if (subtitles.length === 0) return alert('គ្មាន Subtitles ត្រូវកែសម្រួលទេ');
+    const sorted = [...subtitles].sort((a, b) => a.start - b.start);
+    let count = 0;
+    let lastEnd = 0;
+
+    for (let i = 0; i < sorted.length; i++) {
+      const sub = sorted[i];
+      if (sub.audioDuration) {
+        const neededDur = Math.max(0.5, Number((sub.audioDuration + 0.1).toFixed(2)));
+        let newStart = sub.start;
+        // If previous subtitle pushed past this start, shift smoothly
+        if (newStart < lastEnd + 0.05) {
+          newStart = Number((lastEnd + 0.05).toFixed(2));
+        }
+        const newEnd = Number((newStart + neededDur).toFixed(2));
+        updateSubtitle(sub.id, { start: newStart, end: newEnd });
+        lastEnd = newEnd;
+        count++;
+      } else {
+        if (sub.start < lastEnd + 0.05) {
+          const shift = (lastEnd + 0.05) - sub.start;
+          updateSubtitle(sub.id, {
+            start: Number((sub.start + shift).toFixed(2)),
+            end: Number((sub.end + shift).toFixed(2))
+          });
+          lastEnd = sub.end + shift;
+        } else {
+          lastEnd = sub.end;
+        }
+      }
+    }
+
+    if (count === 0) {
+      alert('សូមចុច Generate TTS ជាមុនសិន ទើបអាចតម្រឹមម៉ោងតាមសំឡេងបាន!');
+    } else {
+      alert(`បានតម្រឹមម៉ោង Subtitle ចំនួន ${count} ឱ្យសមស្របតាមសំឡេងនិយាយពេញលេញ 100% មិនដាច់ និងមិនជាន់គ្នា! (Auto-fitted ${count} subtitles)`);
+    }
+  };
+
   const handleTTS = async () => {
     if (subtitles.length === 0) return;
+
+    const readyCount = subtitles.filter(s => !!s.audioUrl).length;
+    const allReady = subtitles.length > 0 && readyCount === subtitles.length;
+
+    let forceRegenerate = false;
+    if (allReady) {
+      const confirm = window.confirm("សំឡេងទាំងអស់ត្រូវបានបង្កើតរួចហើយ។ តើអ្នកចង់បង្កើតសំឡេងថ្មីឡើងវិញទាំងអស់ (Re-generate with updated natural pacing) ដើម្បីជៀសវាងការជាន់គ្នាទេ?");
+      if (!confirm) return;
+      forceRegenerate = true;
+    }
 
     setIsProcessing(true);
 
     try {
       let subsToProcess = subtitles;
       const hasKhmer = subtitles.some(sub => /[\u1780-\u17FF]/.test(sub.text));
-      
+
       if (!hasKhmer && subtitles.length > 0) {
         setStatusText('Auto-translating to Khmer...');
         const transRes = await fetch('/api/ai/translate', {
@@ -219,8 +274,8 @@ export default function SubtitleEditor() {
         const transData = await transRes.json();
         if (transData.success && transData.subtitles) {
           subsToProcess = transData.subtitles.map((translatedSub: any, index: number) => ({
-             ...translatedSub,
-             voice: subtitles[index]?.voice || globalVoice
+            ...translatedSub,
+            voice: subtitles[index]?.voice || globalVoice
           }));
           // Update the UI immediately
           subsToProcess.forEach((sub: any) => updateSubtitle(sub.id, { text: sub.text, voice: sub.voice }));
@@ -232,41 +287,62 @@ export default function SubtitleEditor() {
       for (let i = 0; i < subsToProcess.length; i++) {
         const sub = subsToProcess[i];
         if (!sub.text) continue;
-        
+
+        // Skip subtitles that already have audio generated unless forceRegenerate
+        if (sub.audioUrl && !forceRegenerate) continue;
+
         setStatusText(`Generating TTS (${i + 1}/${subsToProcess.length})...`);
-        
-        try {
-          // Send speed=1.0 to get the highest quality, natural voice from the API.
-          const speed = 1.0;
-          
-          const res = await fetch('/api/ai/tts', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ 
-              text: sub.text, 
-              voice: sub.voice,
-              speed: speed,
-              elevenLabsApiKey: elevenLabsApiKey
-            }),
-          });
 
-          const data = await res.json();
-          if (!data.success) throw new Error(data.error);
+        for (let retry = 0; retry < 2; retry++) {
+          try {
+            // Send speed=1.0 to get the highest quality, natural voice from the API.
+            const speed = 1.0;
 
-          // Fetch duration of the generated audio to allow lip-syncing
-          await new Promise((resolve) => {
-            const audio = new Audio(data.url);
-            audio.onloadedmetadata = () => {
-              updateSubtitle(sub.id, { audioUrl: data.url, audioDuration: audio.duration });
-              resolve(true);
-            };
-            audio.onerror = () => {
-              updateSubtitle(sub.id, { audioUrl: data.url });
-              resolve(false);
-            };
-          });
-        } catch (err: any) {
-          console.warn(`Skipping TTS for subtitle "${sub.text}": ${err.message}`);
+            const res = await fetch('/api/ai/tts', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text: sub.text,
+                voice: sub.voice,
+                speed: speed,
+                elevenLabsApiKey: elevenLabsApiKey
+              }),
+            });
+
+            const data = await res.json();
+            if (!data.success) throw new Error(data.error);
+
+            // Fetch duration of the generated audio to allow lip-syncing
+            await new Promise((resolve) => {
+              const audio = new Audio(data.url);
+              const timer = setTimeout(() => {
+                updateSubtitle(sub.id, { audioUrl: data.url });
+                resolve(true);
+              }, 3000);
+              audio.onloadedmetadata = () => {
+                clearTimeout(timer);
+                updateSubtitle(sub.id, { audioUrl: data.url, audioDuration: audio.duration });
+                resolve(true);
+              };
+              audio.onerror = () => {
+                clearTimeout(timer);
+                updateSubtitle(sub.id, { audioUrl: data.url });
+                resolve(false);
+              };
+            });
+
+            // Brief 300ms pause between requests to prevent Microsoft Edge TTS rate limiting (429)
+            await new Promise(r => setTimeout(r, 300));
+            break;
+          } catch (err: any) {
+            console.warn(`TTS attempt ${retry + 1} for "${sub.text}": ${err.message}`);
+            if (retry === 0) {
+              setStatusText(`Rate limited. Retrying in 1.5s (${i + 1}/${subsToProcess.length})...`);
+              await new Promise(r => setTimeout(r, 1500));
+            } else {
+              console.warn(`Skipping TTS for subtitle "${sub.text}": ${err.message}`);
+            }
+          }
         }
       }
     } catch (error: any) {
@@ -300,7 +376,7 @@ export default function SubtitleEditor() {
       const srtText = subtitles.map((sub, i) => {
         return `${i + 1}\n${formatTimeSRT(sub.start)} --> ${formatTimeSRT(sub.end)}\n${sub.text}`;
       }).join('\n\n');
-      
+
       await navigator.clipboard.writeText(srtText);
       alert('បានចម្លងអត្ថបទជាមួយម៉ោង (SRT Format) រួចរាល់! (Copied as SRT)');
     } catch (e) {
@@ -336,34 +412,14 @@ export default function SubtitleEditor() {
   const handlePaste = async () => {
     let text = '';
     try {
-      text = await navigator.clipboard.readText();
+      if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.readText) {
+        text = await navigator.clipboard.readText();
+      }
     } catch (e) {
-      // Fallback for browsers that block clipboard API
-      const fallbackText = window.prompt('Browser blocked clipboard access. Please paste (Ctrl+V) your subtitles here:');
-      if (fallbackText) {
-        text = fallbackText;
-      } else {
-        return; // User cancelled
-      }
+      // Clipboard access blocked by browser permission; modal will open and user can Ctrl+V in textarea
     }
-
-    try {
-      let data;
-      try {
-        data = JSON.parse(text);
-      } catch (e) {
-        data = parseSRT(text);
-      }
-      
-      if (Array.isArray(data) && data.length > 0 && data[0].start !== undefined) {
-        subtitles.forEach(s => removeSubtitle(s.id));
-        data.forEach(sub => addSubtitle(sub));
-      } else {
-        alert('Invalid subtitle format. Please paste valid SRT or JSON.');
-      }
-    } catch (e: any) {
-      alert(`Failed to parse: ${e.message}`);
-    }
+    setPastedClipboardText(text || '');
+    setIsPasteModalOpen(true);
   };
 
   const handleExport = () => {
@@ -422,10 +478,10 @@ export default function SubtitleEditor() {
         <div className="flex items-center gap-2">
           <Palette className="w-4 h-4 text-zinc-400" />
           <span className="text-xs text-zinc-400 font-medium">Color:</span>
-          <input 
-            type="color" 
+          <input
+            type="color"
             value={subtitleStyle.textColor}
-            onChange={(e) => setSubtitleStyle(prev => ({...prev, textColor: e.target.value}))}
+            onChange={(e) => setSubtitleStyle(prev => ({ ...prev, textColor: e.target.value }))}
             className="w-6 h-6 rounded cursor-pointer bg-transparent border-0 p-0"
             title="Text Color"
           />
@@ -433,9 +489,9 @@ export default function SubtitleEditor() {
         <div className="w-px h-4 bg-white/10"></div>
         <div className="flex items-center gap-2">
           <span className="text-xs text-zinc-400 font-medium">BG:</span>
-          <select 
+          <select
             value={subtitleStyle.backgroundColor}
-            onChange={(e) => setSubtitleStyle(prev => ({...prev, backgroundColor: e.target.value}))}
+            onChange={(e) => setSubtitleStyle(prev => ({ ...prev, backgroundColor: e.target.value }))}
             className="bg-black/60 text-white/90 text-xs px-2 py-1 rounded-md border border-white/10 outline-none focus:border-[#00d2ff] transition-colors"
             title="Background Color"
           >
@@ -451,12 +507,12 @@ export default function SubtitleEditor() {
         <div className="flex items-center gap-2">
           <Type className="w-4 h-4 text-zinc-400" />
           <span className="text-xs text-zinc-400 font-medium">Size:</span>
-          <input 
+          <input
             type="number"
             min="12"
             max="72"
             value={subtitleStyle.fontSize}
-            onChange={(e) => setSubtitleStyle(prev => ({...prev, fontSize: Number(e.target.value)}))}
+            onChange={(e) => setSubtitleStyle(prev => ({ ...prev, fontSize: Number(e.target.value) }))}
             className="w-12 bg-black/60 text-white/90 text-xs px-2 py-1 rounded-md border border-white/10 outline-none text-center focus:border-[#00d2ff] transition-colors"
             title="Font Size"
           />
@@ -464,8 +520,8 @@ export default function SubtitleEditor() {
         <div className="w-px h-4 bg-white/10"></div>
         <div className="flex items-center gap-2">
           <label className="flex items-center gap-1 cursor-pointer">
-            <input 
-              type="checkbox" 
+            <input
+              type="checkbox"
               checked={coverWatermark?.enabled || false}
               onChange={(e) => setCoverWatermark(prev => ({ enabled: e.target.checked, height: prev?.height || 15 }))}
               className="w-3.5 h-3.5 rounded border-white/20 bg-black/40 text-[#00d2ff] focus:ring-0 cursor-pointer"
@@ -473,7 +529,7 @@ export default function SubtitleEditor() {
             <span className="text-xs text-zinc-400 font-medium whitespace-nowrap">Blur Cover</span>
           </label>
           {coverWatermark?.enabled && (
-            <input 
+            <input
               type="range"
               min="5"
               max="50"
@@ -487,8 +543,8 @@ export default function SubtitleEditor() {
         <div className="w-px h-4 bg-white/10"></div>
         <div className="flex items-center gap-2">
           <label className="flex items-center gap-1 cursor-pointer">
-            <input 
-              type="checkbox" 
+            <input
+              type="checkbox"
               checked={animatedSubtitles}
               onChange={(e) => setAnimatedSubtitles(e.target.checked)}
               className="w-3.5 h-3.5 rounded border-white/20 bg-black/40 text-[#00d2ff] focus:ring-0 cursor-pointer"
@@ -497,7 +553,7 @@ export default function SubtitleEditor() {
           </label>
         </div>
       </div>
-      
+
       {/* Table Header */}
       <div className="grid grid-cols-[60px_60px_1fr_120px_40px_30px] gap-3 pl-2 pr-4 text-zinc-400 text-sm font-medium pb-2 border-b border-white/10 text-center items-center shrink-0">
         <div>Start(s)</div>
@@ -515,25 +571,48 @@ export default function SubtitleEditor() {
         ) : (
           subtitles.map(sub => (
             <div key={sub.id} className="grid grid-cols-[60px_60px_1fr_120px_40px_30px] gap-3 items-center bg-white/5 p-2 rounded-xl border border-white/5 hover:border-white/10 hover:bg-white/10 transition-all shadow-sm group">
-              <input 
-                type="number" 
-                value={sub.start} 
-                onChange={(e) => updateSubtitle(sub.id, { start: Number(e.target.value) })}
-                className="bg-black/40 text-white/90 text-xs text-center border border-white/10 focus:border-[#00d2ff] focus:ring-1 focus:ring-[#00d2ff] rounded-lg p-1.5 outline-none w-full transition-all" 
-              />
-              <input 
-                type="number" 
-                value={sub.end} 
-                onChange={(e) => updateSubtitle(sub.id, { end: Number(e.target.value) })}
-                className="bg-black/40 text-white/90 text-xs text-center border border-white/10 focus:border-[#00d2ff] focus:ring-1 focus:ring-[#00d2ff] rounded-lg p-1.5 outline-none w-full transition-all" 
-              />
-              <textarea 
-                value={sub.text} 
+              <div className="flex flex-col items-center gap-0.5">
+                <input
+                  type="number"
+                  step="0.1"
+                  value={sub.start}
+                  onChange={(e) => updateSubtitle(sub.id, { start: Number(e.target.value) })}
+                  className="bg-black/40 text-white/90 text-xs text-center border border-white/10 focus:border-[#00d2ff] focus:ring-1 focus:ring-[#00d2ff] rounded-lg p-1.5 outline-none w-full transition-all"
+                />
+                <span className="text-[10px] text-zinc-500 font-mono" title="រយៈពេលបង្ហាញលើអេក្រង់">
+                  {Math.max(0, sub.end - sub.start).toFixed(1)}s
+                </span>
+              </div>
+              <div className="flex flex-col items-center gap-0.5">
+                <input
+                  type="number"
+                  step="0.1"
+                  value={sub.end}
+                  onChange={(e) => updateSubtitle(sub.id, { end: Number(e.target.value) })}
+                  className="bg-black/40 text-white/90 text-xs text-center border border-white/10 focus:border-[#00d2ff] focus:ring-1 focus:ring-[#00d2ff] rounded-lg p-1.5 outline-none w-full transition-all"
+                />
+                {sub.audioDuration ? (
+                  <button
+                    onClick={() => {
+                      const newEnd = Number((sub.start + sub.audioDuration!).toFixed(2));
+                      updateSubtitle(sub.id, { end: newEnd });
+                    }}
+                    title="ចុចដើម្បីតម្រឹម End ឱ្យស្មើនឹងរយៈពេលសំឡេងនិយាយ (Auto-fit End to voice)"
+                    className="text-[10px] text-[#00d2ff] hover:underline font-mono truncate max-w-full"
+                  >
+                    🔊 {sub.audioDuration.toFixed(1)}s
+                  </button>
+                ) : (
+                  <span className="text-[10px] text-zinc-600 font-mono">-</span>
+                )}
+              </div>
+              <textarea
+                value={sub.text}
                 onChange={(e) => handleTextChange(sub.id, e.target.value)}
                 rows={1}
-                className="bg-black/40 text-white/90 text-sm px-3 py-1.5 rounded-lg border border-white/10 focus:border-[#00d2ff] focus:ring-1 focus:ring-[#00d2ff] outline-none w-full transition-all resize-y min-h-[36px]" 
+                className="bg-black/40 text-white/90 text-sm px-3 py-1.5 rounded-lg border border-white/10 focus:border-[#00d2ff] focus:ring-1 focus:ring-[#00d2ff] outline-none w-full transition-all resize-y min-h-[36px]"
               />
-              <select 
+              <select
                 value={sub.voice}
                 onChange={(e) => handleVoiceChange(sub.id, e.target.value)}
                 className="bg-black/40 text-white/90 text-xs px-2 py-1.5 rounded-lg border border-white/10 focus:border-[#00d2ff] focus:ring-1 focus:ring-[#00d2ff] outline-none w-full truncate transition-all"
@@ -544,13 +623,17 @@ export default function SubtitleEditor() {
                   <option key={v.id} value={`elevenlabs_${v.id}`}>Clone: {v.name}</option>
                 ))}
               </select>
-              <button 
+              <button
                 onClick={() => playSubtitleAudio(sub.audioUrl)}
-                className="flex justify-center items-center text-zinc-500 hover:text-[#00d2ff] opacity-50 group-hover:opacity-100 transition-all bg-black/20 hover:bg-white/10 w-8 h-8 rounded-full"
+                title={sub.audioUrl ? "ស្តាប់សំឡេង (Play Voice)" : "មិនទាន់មានសំឡេង (Click Generate TTS)"}
+                className={`flex justify-center items-center transition-all w-8 h-8 rounded-full ${sub.audioUrl
+                  ? 'text-[#00d2ff] bg-[#00d2ff]/15 hover:bg-[#00d2ff]/25 opacity-100 shadow-[0_0_8px_rgba(0,210,255,0.25)]'
+                  : 'text-zinc-500 hover:text-[#00d2ff] opacity-40 group-hover:opacity-75 bg-black/20 hover:bg-white/10'
+                  }`}
               >
                 <Play className="w-4 h-4 ml-0.5" />
               </button>
-              <button 
+              <button
                 onClick={() => removeSubtitle(sub.id)}
                 className="flex justify-center items-center text-zinc-500 hover:text-red-400 opacity-50 group-hover:opacity-100 transition-all bg-black/20 hover:bg-red-500/10 w-8 h-8 rounded-full"
               >
@@ -563,18 +646,25 @@ export default function SubtitleEditor() {
 
       <div className="flex flex-col gap-3 mt-auto shrink-0 border-t border-white/5 pt-4">
         {/* Action Buttons Row 1 */}
-        <div className="grid grid-cols-4 gap-3">
-          <button onClick={handleImport} className="flex items-center justify-center gap-2 bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white py-2 px-3 rounded-xl text-xs font-medium transition-all focus:outline-none active:scale-95">
-            <Upload className="w-4 h-4 shrink-0" /> <span className="truncate hidden sm:inline">Import</span>
+        <div className="grid grid-cols-5 gap-2">
+          <button onClick={handleImport} className="flex items-center justify-center gap-1.5 bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white py-2 px-2 rounded-xl text-xs font-medium transition-all focus:outline-none active:scale-95">
+            <Upload className="w-3.5 h-3.5 shrink-0" /> <span className="truncate hidden sm:inline">Import</span>
           </button>
-          <button onClick={handleExport} className="flex items-center justify-center gap-2 bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white py-2 px-3 rounded-xl text-xs font-medium transition-all focus:outline-none active:scale-95">
-            <Download className="w-4 h-4 shrink-0" /> <span className="truncate hidden sm:inline">Export</span>
+          <button onClick={handleExport} className="flex items-center justify-center gap-1.5 bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white py-2 px-2 rounded-xl text-xs font-medium transition-all focus:outline-none active:scale-95">
+            <Download className="w-3.5 h-3.5 shrink-0" /> <span className="truncate hidden sm:inline">Export</span>
           </button>
-          <button onClick={handleCopy} className="flex items-center justify-center gap-2 bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white py-2 px-3 rounded-xl text-xs font-medium transition-all focus:outline-none active:scale-95">
-            <Copy className="w-4 h-4 shrink-0" /> <span className="truncate hidden sm:inline">Copy</span>
+          <button onClick={handleCopy} className="flex items-center justify-center gap-1.5 bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white py-2 px-2 rounded-xl text-xs font-medium transition-all focus:outline-none active:scale-95">
+            <Copy className="w-3.5 h-3.5 shrink-0" /> <span className="truncate hidden sm:inline">Copy</span>
           </button>
-          <button onClick={handlePaste} className="flex items-center justify-center gap-2 bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white py-2 px-3 rounded-xl text-xs font-medium transition-all focus:outline-none active:scale-95">
-            <ClipboardPaste className="w-4 h-4 shrink-0" /> <span className="truncate hidden sm:inline">Paste</span>
+          <button
+            onClick={handlePaste}
+            title="បញ្ចូល Script (Paste Script / Plain Text / SRT)"
+            className="flex items-center justify-center gap-1.5 bg-[#00d2ff]/10 hover:bg-[#00d2ff]/20 border border-[#00d2ff]/30 text-[#00d2ff] hover:text-white py-2 px-2 rounded-xl text-xs font-semibold transition-all focus:outline-none active:scale-95 shadow-[0_0_10px_rgba(0,210,255,0.15)]"
+          >
+            <ClipboardPaste className="w-3.5 h-3.5 shrink-0" /> <span className="truncate hidden sm:inline">Paste</span>
+          </button>
+          <button onClick={handleAutoFitAll} title="តម្រឹមម៉ោង Subtitle ទាំងអស់ឱ្យស្មើនឹងសំឡេងនិយាយ (Auto-fit all to voice)" className="flex items-center justify-center gap-1.5 bg-[#00d2ff]/10 hover:bg-[#00d2ff]/20 border border-[#00d2ff]/30 text-[#00d2ff] py-2 px-2 rounded-xl text-xs font-medium transition-all focus:outline-none active:scale-95 shadow-[0_0_10px_rgba(0,210,255,0.1)]">
+            <Wand2 className="w-3.5 h-3.5 shrink-0" /> <span className="truncate">Auto-Fit</span>
           </button>
         </div>
 
@@ -586,14 +676,39 @@ export default function SubtitleEditor() {
           <button onClick={handleTranslate} className="flex items-center justify-center gap-2 border border-[#ffa500]/30 text-white py-2.5 px-3 rounded-xl text-sm font-medium transition-all bg-gradient-to-r from-[#ffa500]/10 to-[#ffb833]/10 hover:from-[#ffa500]/20 hover:to-[#ffb833]/20 shadow-[0_0_15px_rgba(255,165,0,0.15)] group focus:outline-none active:scale-95">
             <Languages className="w-4 h-4 text-[#ffa500] shrink-0 group-hover:scale-110 transition-transform" /> <span className="truncate">Translate</span>
           </button>
-          <button onClick={handleTTS} className="flex items-center justify-center gap-2 bg-white/5 hover:bg-white/10 border border-white/10 hover:border-[#00d2ff]/50 text-white py-2.5 px-3 rounded-xl text-sm font-medium transition-all group focus:outline-none active:scale-95">
-            <Mic className="w-4 h-4 shrink-0 group-hover:text-[#00d2ff] transition-colors" /> <span className="truncate">Generate TTS</span>
-          </button>
+          {(() => {
+            const readyCount = subtitles.filter(s => !!s.audioUrl).length;
+            const allReady = subtitles.length > 0 && readyCount === subtitles.length;
+            return (
+              <button
+                onClick={handleTTS}
+                className={`flex items-center justify-center gap-2 border text-white py-2.5 px-3 rounded-xl text-sm font-medium transition-all group focus:outline-none active:scale-95 ${allReady
+                  ? 'bg-[#00d2ff]/15 border-[#00d2ff]/40 text-[#00d2ff]'
+                  : 'bg-white/5 hover:bg-white/10 border-white/10 hover:border-[#00d2ff]/50'
+                  }`}
+              >
+                <Mic className={`w-4 h-4 shrink-0 transition-colors ${allReady ? 'text-[#00d2ff]' : 'group-hover:text-[#00d2ff]'}`} />
+                <span className="truncate">
+                  {subtitles.length > 0 ? `TTS (${readyCount}/${subtitles.length})` : 'Generate TTS'}
+                </span>
+              </button>
+            );
+          })()}
           <button onClick={handleHighlight} className="flex items-center justify-center gap-2 border border-[#ff00ff]/30 text-white py-2.5 px-3 rounded-xl text-sm font-medium transition-all bg-gradient-to-r from-[#ff00ff]/10 to-[#8a2be2]/10 hover:from-[#ff00ff]/20 hover:to-[#8a2be2]/20 shadow-[0_0_15px_rgba(255,0,255,0.15)] group focus:outline-none active:scale-95">
             <Sparkles className="w-4 h-4 text-[#ff00ff] shrink-0 group-hover:scale-110 transition-transform" /> <span className="truncate">AI Highlight</span>
           </button>
         </div>
       </div>
+
+      {/* Paste Script Modal */}
+      <PasteScriptModal
+        isOpen={isPasteModalOpen}
+        onClose={() => {
+          setIsPasteModalOpen(false);
+          setPastedClipboardText('');
+        }}
+        initialText={pastedClipboardText}
+      />
     </div>
   );
 }

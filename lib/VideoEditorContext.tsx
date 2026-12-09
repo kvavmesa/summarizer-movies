@@ -9,7 +9,26 @@ export type VideoFile = {
   file?: File;
   trimStart?: number;
   trimEnd?: number;
+  // Video adjustments
+  brightness?: number;     // 100 default
+  contrast?: number;       // 100 default
+  saturation?: number;     // 100 default
+  flipHorizontal?: boolean;// false default
+  rotation?: number;       // 0, 90, 180, 270 default 0
+  speed?: number;          // 1.0 default
+  volume?: number;         // 100 default
 };
+
+export type VideoBackgroundType = 'blur' | 'color' | 'gradient';
+
+export type VideoBackgroundConfig = {
+  type: VideoBackgroundType;
+  color: string;
+  gradient: string;
+  blurAmount: number;
+};
+
+export type VideoFitMode = 'contain' | 'cover';
 
 export type BRoll = {
   id: string;
@@ -61,6 +80,7 @@ type VideoEditorContextType = {
   duplicateVideo: (id: string) => void;
   removeVideos: (ids: string[]) => void;
   subtitles: Subtitle[];
+  setSubtitles: React.Dispatch<React.SetStateAction<Subtitle[]>>;
   addSubtitle: (subtitle: Subtitle) => void;
   updateSubtitle: (id: string, updates: Partial<Subtitle>) => void;
   removeSubtitle: (id: string) => void;
@@ -109,6 +129,12 @@ type VideoEditorContextType = {
   setBgMusicVolume: React.Dispatch<React.SetStateAction<number>>;
   customWatermark: File | null;
   setCustomWatermark: React.Dispatch<React.SetStateAction<File | null>>;
+  videoBackground: VideoBackgroundConfig;
+  setVideoBackground: React.Dispatch<React.SetStateAction<VideoBackgroundConfig>>;
+  videoFitMode: VideoFitMode;
+  setVideoFitMode: React.Dispatch<React.SetStateAction<VideoFitMode>>;
+  videoPadding: number;
+  setVideoPadding: React.Dispatch<React.SetStateAction<number>>;
 };
 
 const VideoEditorContext = createContext<VideoEditorContextType | undefined>(undefined);
@@ -138,6 +164,14 @@ export function VideoEditorProvider({ children }: { children: ReactNode }) {
   const [bRolls, setBRolls] = useState<BRoll[]>([]);
   const [speechRate, setSpeechRate] = useState<number>(1.0);
   const [syncVoice, setSyncVoice] = useState<boolean>(false);
+  const [videoBackground, setVideoBackground] = useState<VideoBackgroundConfig>({
+    type: 'color',
+    color: '#000000',
+    gradient: 'linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%)',
+    blurAmount: 25,
+  });
+  const [videoFitMode, setVideoFitMode] = useState<VideoFitMode>('contain');
+  const [videoPadding, setVideoPadding] = useState<number>(0);
   const [elevenLabsApiKey, setElevenLabsApiKey] = useState('');
   const [geminiApiKey, setGeminiApiKey] = useState('');
   const [gladiaApiKey, setGladiaApiKey] = useState('');
@@ -240,6 +274,7 @@ export function VideoEditorProvider({ children }: { children: ReactNode }) {
         duplicateVideo,
         removeVideos,
         subtitles,
+        setSubtitles,
         addSubtitle,
         updateSubtitle,
         removeSubtitle,
@@ -302,7 +337,13 @@ export function VideoEditorProvider({ children }: { children: ReactNode }) {
         bgMusicVolume,
         setBgMusicVolume,
         customWatermark,
-        setCustomWatermark
+        setCustomWatermark,
+        videoBackground,
+        setVideoBackground,
+        videoFitMode,
+        setVideoFitMode,
+        videoPadding,
+        setVideoPadding
       }}
     >
       {children}

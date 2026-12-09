@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import { generateWithGeminiFailover, resolveApiKey } from '@/lib/gemini';
 
 export async function POST(req: Request) {
   try {
@@ -9,19 +9,19 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'គ្មានអត្ថបទសម្រាប់បកប្រែទេ' }, { status: 400 });
     }
 
-    // ហៅ Gemini API មកប្រើ
-    const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY as string);
-    const model = genAI.getGenerativeModel({ model: 'gemini-3.5-flash' }); // ប្រើម៉ូដែលលឿន
+    const apiKey = resolveApiKey(undefined, process.env.GEMINI_API_KEY);
+    if (!apiKey) {
+      return NextResponse.json({ error: 'GEMINI_API_KEY មិនទាន់បានកំណត់ទេ' }, { status: 400 });
+    }
 
-    // បញ្ជា AI ឱ្យបកប្រែ
     const prompt = `អ្នកគឺជាអ្នកជំនាញបកប្រែភាសា។ សូមបកប្រែអត្ថបទខាងក្រោមនេះទៅជាភាសាខ្មែរឱ្យបានត្រឹមត្រូវ តាមបរិបទ និងងាយយល់បំផុត។ កុំឆ្លើយអ្វីផ្សេងក្រៅពីលទ្ធផលបកប្រែ៖\n\n${text}`;
-    
-    const result = await model.generateContent(prompt);
+
+    const result = await generateWithGeminiFailover(apiKey, prompt, {}, 'Translate route', 1);
     const translatedText = result.response.text();
 
     return NextResponse.json({ translation: translatedText }, { status: 200 });
-  } catch (error) {
+  } catch (error: any) {
     console.error('Translation error:', error);
-    return NextResponse.json({ error: 'បរាជ័យក្នុងការបកប្រែ។ សូមពិនិត្យ API Key របស់អ្នក។' }, { status: 500 });
+    return NextResponse.json({ error: 'បរាជ័យក្នុងការបកប្រែ៖ ' + (error?.message || 'Server error') }, { status: 500 });
   }
 }

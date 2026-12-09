@@ -134,7 +134,7 @@ export default function StudioPage() {
   // Dynamic grid template depending on what is shown
   let gridCols = "grid-cols-1 ";
   if (showMediaLibrary) {
-    gridCols += "lg:grid-cols-[300px_1fr_1fr]";
+    gridCols += "lg:grid-cols-[330px_1fr_1fr]";
   } else {
     gridCols += "lg:grid-cols-[1fr_1fr]";
   }

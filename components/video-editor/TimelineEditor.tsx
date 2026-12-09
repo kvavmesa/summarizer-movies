@@ -5,7 +5,7 @@ import { Plus, Trash2, Scissors, Search, Film, Type } from 'lucide-react';
 import { useVideoEditor } from '@/lib/VideoEditorContext';
 
 export default function TimelineEditor() {
-  const { videos, selectedVideoIds, activeVideoId, durations, subtitles, addSubtitle, removeSubtitle } = useVideoEditor();
+  const { videos, selectedVideoIds, activeVideoId, durations, subtitles, addSubtitle, removeSubtitle, updateSubtitle } = useVideoEditor();
   const [selectedSubId, setSelectedSubId] = useState<string | null>(null);
   const [zoomLevel, setZoomLevel] = useState(1);
   
@@ -20,6 +20,48 @@ export default function TimelineEditor() {
       end: lastEnd + 5,
       text: 'New Subtitle',
       voice: 'Khmer - Piseth'
+    });
+  };
+
+  const handleSplitItem = () => {
+    if (!selectedSubId) {
+      alert("សូមចុចជ្រើសរើស Subtitle មួយក្នុង Timeline សិនដើម្បីពុះ (Please select a subtitle first)");
+      return;
+    }
+    const sub = subtitles.find(s => s.id === selectedSubId);
+    if (!sub) return;
+
+    const dur = sub.end - sub.start;
+    if (dur < 0.8) {
+      alert("Subtitle ខ្លីពេក មិនអាចពុះបានទេ (Subtitle is too short to split)");
+      return;
+    }
+
+    const mid = Number((sub.start + dur / 2).toFixed(2));
+    const words = sub.text.trim().split(/\s+/);
+    let text1 = sub.text;
+    let text2 = '...';
+    if (words.length > 1) {
+      const half = Math.ceil(words.length / 2);
+      text1 = words.slice(0, half).join(' ');
+      text2 = words.slice(half).join(' ');
+    }
+
+    // Update first half
+    updateSubtitle(sub.id, {
+      end: mid,
+      text: text1,
+      audioUrl: undefined,
+      audioDuration: undefined
+    });
+
+    // Add second half
+    addSubtitle({
+      id: Math.random().toString(36).substring(7),
+      start: mid,
+      end: sub.end,
+      text: text2,
+      voice: sub.voice || 'Khmer - Piseth'
     });
   };
 
@@ -110,7 +152,7 @@ export default function TimelineEditor() {
           <button onClick={handleDeleteItem} className="flex items-center gap-2 bg-white/5 hover:bg-red-500/10 border border-white/10 hover:border-red-500/30 text-white/90 hover:text-red-400 py-1.5 px-3 rounded-xl text-sm transition-all shadow-sm">
             <Trash2 className="w-4 h-4" /> Delete Item
           </button>
-          <button className="flex items-center gap-2 bg-white/5 hover:bg-white/10 border border-white/10 text-white/90 py-1.5 px-3 rounded-xl text-sm transition-all shadow-sm">
+          <button onClick={handleSplitItem} className="flex items-center gap-2 bg-white/5 hover:bg-white/10 border border-white/10 text-white/90 hover:text-[#00d2ff] py-1.5 px-3 rounded-xl text-sm transition-all shadow-sm active:scale-95" title="ពុះ Subtitle ជាពីរតាមកាយវិការតួអង្គ">
             <Scissors className="w-4 h-4 text-[#00d2ff]" /> Split Item
           </button>
         </div>

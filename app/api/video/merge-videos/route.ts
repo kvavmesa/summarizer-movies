@@ -35,7 +35,7 @@ export async function POST(req: NextRequest) {
     await ensureDir(tempDir);
 
     // Trigger cleanup in background
-    cleanupOldFiles(uploadDir, 2).catch(console.error);
+    cleanupOldFiles(uploadDir, 24).catch(console.error);
     cleanupOldFiles(tempDir, 2).catch(console.error);
 
     const sessionId = crypto.randomUUID();
@@ -61,6 +61,23 @@ export async function POST(req: NextRequest) {
 
     const stream = new ReadableStream({
       start(controller) {
+        let isClosed = false;
+        const safeEnqueue = (data: any) => {
+          if (isClosed) return;
+          try {
+            controller.enqueue(new TextEncoder().encode(JSON.stringify(data) + '\n'));
+          } catch (e) {
+            isClosed = true;
+          }
+        };
+        const safeClose = () => {
+          if (isClosed) return;
+          isClosed = true;
+          try {
+            controller.close();
+          } catch (e) {}
+        };
+
         const listPath = join(tempDir, `${sessionId}-list.txt`);
         const listContent = tempFiles.map((f, i) => {
           let entry = `file '${f.replace(/\\/g, '/')}'`;
@@ -84,18 +101,18 @@ export async function POST(req: NextRequest) {
             '-c:v libx264',
             '-c:a aac',
             '-ar 44100',
-            '-preset veryfast'
+            '-preset ultrafast'
           ])
           .on('progress', (progress) => {
             if (progress && typeof progress.percent === 'number') {
               const percent = Math.min(99, Math.round(progress.percent));
-              controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: 'progress', percent }) + '\n'));
+              safeEnqueue({ type: 'progress', percent });
             }
           })
           .on('error', (err: any) => {
             console.error('FFmpeg Merge Error:', err);
-            controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: 'error', message: err.message }) + '\n'));
-            controller.close();
+            safeEnqueue({ type: 'error', message: err.message });
+            safeClose();
           })
           .on('end', () => {
             // Cleanup temp files
@@ -115,8 +132,8 @@ export async function POST(req: NextRequest) {
             } catch(e) {
               console.error('Error cleaning up list file', e);
             }
-            controller.enqueue(new TextEncoder().encode(JSON.stringify({ type: 'done', url: outputUrl }) + '\n'));
-            controller.close();
+            safeEnqueue({ type: 'done', url: outputUrl });
+            safeClose();
           })
           .save(outputPath);
       }

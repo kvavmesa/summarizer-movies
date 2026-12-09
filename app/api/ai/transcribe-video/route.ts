@@ -3,6 +3,12 @@ import crypto from 'crypto';
 import { writeFile, mkdir, readFile } from 'fs/promises';
 import { join } from 'path';
 import fs from 'fs';
+import ffmpeg from 'fluent-ffmpeg';
+import ffmpegStatic from 'ffmpeg-static';
+
+if (ffmpegStatic) {
+  ffmpeg.setFfmpegPath(ffmpegStatic);
+}
 
 async function ensureDir(dir: string) {
   try {
@@ -13,14 +19,18 @@ async function ensureDir(dir: string) {
 }
 
 export async function POST(req: NextRequest) {
+  let videoPath = '';
+  let audioToUploadPath = '';
+
   try {
     const formData = await req.formData();
     const file = formData.get('video') as File;
     const voice = (formData.get('voice') as string) || 'Khmer - Piseth';
 
-    const gladiaApiKey = formData.get('gladiaApiKey') as string;
+    const gladiaApiKey = (formData.get('gladiaApiKey') as string) || process.env.GLADIA_API_KEY || '';
+    const cleanGladiaKey = gladiaApiKey.trim().replace(/^["']|["']$/g, '');
     
-    if (!gladiaApiKey) {
+    if (!cleanGladiaKey) {
       return NextResponse.json({ success: false, error: 'Gladia API Key is required. Please set it in Settings.' }, { status: 400 });
     }
 
@@ -31,19 +41,20 @@ export async function POST(req: NextRequest) {
     }
 
     let audioUrl = videoUrl;
-    let videoPath = '';
     const { generateHash, getCachedData, setCachedData } = await import('@/lib/cache');
     let fileHash = '';
+
+    const uploadDir = join(process.cwd(), 'public', 'uploads');
+    const tempDir = join(process.cwd(), 'tmp');
+    await ensureDir(uploadDir);
+    await ensureDir(tempDir);
+
+    const sessionId = crypto.randomUUID();
 
     if (videoUrl) {
       // Use the URL as the cache key hash
       fileHash = crypto.createHash('md5').update(videoUrl).digest('hex');
     } else {
-      // Save video locally first because Gladia SDK usually prefers a local path or URL
-      const uploadDir = join(process.cwd(), 'public', 'uploads');
-      await ensureDir(uploadDir);
-
-      const sessionId = crypto.randomUUID();
       const ext = file.name.split('.').pop() || 'mp4';
       videoPath = join(uploadDir, `${sessionId}-video.${ext}`);
       
@@ -66,32 +77,60 @@ export async function POST(req: NextRequest) {
     }
 
     if (!audioUrl && file) {
-      const buffer = await readFile(videoPath);
-      // 1. Upload the file to Gladia
+      // Extract lightweight mono MP3 audio to reduce upload size by 98% (avoiding upload timeouts & 413 limits)
+      const extractedAudioPath = join(tempDir, `${sessionId}-audio.mp3`);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          ffmpeg(videoPath)
+            .noVideo()
+            .audioCodec('libmp3lame')
+            .audioBitrate('64k')
+            .audioChannels(1)
+            .audioFrequency(16000)
+            .save(extractedAudioPath)
+            .on('end', () => resolve())
+            .on('error', (err) => reject(err));
+        });
+        audioToUploadPath = extractedAudioPath;
+      } catch (err) {
+        console.warn('FFmpeg audio extract failed, falling back to original video file:', err);
+        audioToUploadPath = videoPath;
+      }
+
+      const audioBuffer = await readFile(audioToUploadPath);
+      const isMp3 = audioToUploadPath.endsWith('.mp3');
+
+      // 1. Upload the lightweight audio file to Gladia
       const uploadFormData = new FormData();
-      uploadFormData.append('audio', new Blob([buffer]), file.name);
+      uploadFormData.append('audio', new Blob([audioBuffer], { type: isMp3 ? 'audio/mpeg' : 'video/mp4' }), isMp3 ? 'audio.mp3' : file.name);
 
       const uploadRes = await fetch('https://api.gladia.io/v2/upload', {
         method: 'POST',
         headers: {
-          'x-gladia-key': gladiaApiKey
+          'x-gladia-key': cleanGladiaKey
         },
         body: uploadFormData
       });
 
       if (!uploadRes.ok) {
-        const err = await uploadRes.text();
-        throw new Error('Failed to upload file to Gladia: ' + err);
+        const errText = await uploadRes.text();
+        console.error('Gladia upload error:', uploadRes.status, errText);
+        throw new Error(`Failed to upload file to Gladia (HTTP ${uploadRes.status}): ${errText || uploadRes.statusText}`);
       }
       const uploadData = await uploadRes.json();
       audioUrl = uploadData.audio_url;
+
+      // Clean up extracted temp audio file
+      if (audioToUploadPath && audioToUploadPath !== videoPath) {
+        try { fs.unlinkSync(audioToUploadPath); } catch (e) {}
+      }
     }
 
-    // 2. Request transcription
-    const transcribeRes = await fetch('https://api.gladia.io/v2/transcription', {
+    // 2. Request transcription via Gladia v2 pre-recorded
+    const transcribeRes = await fetch('https://api.gladia.io/v2/pre-recorded', {
       method: 'POST',
       headers: {
-        'x-gladia-key': gladiaApiKey,
+        'x-gladia-key': cleanGladiaKey,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
@@ -102,7 +141,7 @@ export async function POST(req: NextRequest) {
 
     if (!transcribeRes.ok) {
       const err = await transcribeRes.text();
-      throw new Error('Failed to start Gladia transcription: ' + err);
+      throw new Error(`Failed to start Gladia transcription (HTTP ${transcribeRes.status}): ${err}`);
     }
     const transcribeData = await transcribeRes.json();
     let resultUrl = transcribeData.result_url;
@@ -112,20 +151,20 @@ export async function POST(req: NextRequest) {
     while (true) {
       await new Promise(resolve => setTimeout(resolve, 3000));
       const pollRes = await fetch(resultUrl, {
-        headers: { 'x-gladia-key': gladiaApiKey }
+        headers: { 'x-gladia-key': cleanGladiaKey }
       });
       const pollData = await pollRes.json();
       if (pollData.status === 'done') {
         transcriptionResult = pollData.result;
         break;
       } else if (pollData.status === 'error') {
-        throw new Error('Gladia transcription failed');
+        throw new Error('Gladia transcription failed: ' + JSON.stringify(pollData.error || 'Unknown error'));
       }
     }
 
     // Cleanup temp file
     try {
-      fs.unlinkSync(videoPath);
+      if (videoPath && fs.existsSync(videoPath)) fs.unlinkSync(videoPath);
     } catch (e) {
       console.error('Error cleaning up file', e);
     }
@@ -146,6 +185,12 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ success: true, subtitles });
 
   } catch (error: any) {
+    // Cleanup on error
+    try {
+      if (videoPath && fs.existsSync(videoPath)) fs.unlinkSync(videoPath);
+      if (audioToUploadPath && audioToUploadPath !== videoPath && fs.existsSync(audioToUploadPath)) fs.unlinkSync(audioToUploadPath);
+    } catch (e) {}
+
     console.error('Gladia Transcribe API Error:', error);
     return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
   }

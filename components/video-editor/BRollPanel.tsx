@@ -10,10 +10,6 @@ export default function BRollPanel() {
   const [errorMsg, setErrorMsg] = useState('');
 
   const handleGenerateBRoll = async () => {
-    if (!geminiApiKey || !pexelsApiKey) {
-      setErrorMsg('Please add Gemini and Pexels API keys in Settings.');
-      return;
-    }
     if (subtitles.length === 0) {
       setErrorMsg('Please transcribe the video first.');
       return;

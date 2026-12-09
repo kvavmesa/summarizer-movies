@@ -3,14 +3,14 @@ import { useVideoEditor } from '@/lib/VideoEditorContext';
 import { Play, Pause, Volume2, VolumeX } from 'lucide-react';
 
 export default function VideoPlayer() {
-  const { 
-    videos, 
-    activeVideoId, 
-    selectedVideoIds, 
-    setActiveVideoId, 
-    subtitles, 
-    subtitleStyle, 
-    durations, 
+  const {
+    videos,
+    activeVideoId,
+    selectedVideoIds,
+    setActiveVideoId,
+    subtitles,
+    subtitleStyle,
+    durations,
     setDurations,
     coverWatermark,
     speechRate,
@@ -19,24 +19,32 @@ export default function VideoPlayer() {
     bgMusicUrl,
     bgMusicVolume,
     animatedSubtitles,
-    bRolls
+    bRolls,
+    videoBackground,
+    videoFitMode,
+    videoPadding
   } = useVideoEditor();
-  
+
   const playlistIds = selectedVideoIds.length > 0 ? selectedVideoIds : (activeVideoId ? [activeVideoId] : []);
   const playlist = playlistIds.map(id => videos.find(v => v.id === id)).filter(Boolean) as typeof videos;
-  
+
   const [currentIndex, setCurrentIndex] = useState(0);
   const [localTime, setLocalTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const isPlayingRef = useRef(false);
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
+
   const [volume, setVolume] = useState(1);
   const [showSubtitles, setShowSubtitles] = useState(true);
-  const [videoDimensions, setVideoDimensions] = useState<{w: number, h: number} | null>(null);
+  const [videoDimensions, setVideoDimensions] = useState<{ w: number, h: number } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const bgVideoRef = useRef<HTMLVideoElement>(null);
   const bgAudioRef = useRef<HTMLAudioElement>(null);
   const pendingSeekRef = useRef<number | null>(null);
-  
+
   // Map of subtitle ID → pre-loaded HTMLAudioElement
   const audioRefs = useRef<{ [key: string]: HTMLAudioElement }>({});
   // Track which subtitle ID is currently active so we don't re-trigger on every timeupdate
@@ -47,6 +55,8 @@ export default function VideoPlayer() {
   const playedAudioIdsRef = useRef<Set<string>>(new Set());
   // Track the previous global time to detect missed short subtitles
   const lastGlobalTimeRef = useRef<number>(0);
+  // Track subtitle queued to play next so speech is NEVER cut off mid-sentence
+  const pendingAudioSubRef = useRef<any>(null);
 
   // Pre-load all audio elements when subtitles change
   useEffect(() => {
@@ -90,7 +100,18 @@ export default function VideoPlayer() {
   }, [bgMusicVolume, bgMusicUrl]);
 
   const stopAllAudio = () => {
+    pendingAudioSubRef.current = null;
+    Object.values(audioRefs.current).forEach(a => {
+      if (a) {
+        a.onended = null;
+        if (!a.paused) {
+          a.pause();
+          a.currentTime = 0;
+        }
+      }
+    });
     if (playingAudioRef.current) {
+      playingAudioRef.current.onended = null;
       playingAudioRef.current.pause();
       playingAudioRef.current.currentTime = 0;
       playingAudioRef.current = null;
@@ -120,7 +141,7 @@ export default function VideoPlayer() {
     e.currentTarget.volume = volume;
     const currentVideo = playlist[currentIndex];
     const ts = currentVideo?.trimStart || 0;
-    
+
     if (pendingSeekRef.current !== null) {
       e.currentTarget.currentTime = pendingSeekRef.current;
       if (bgVideoRef.current) bgVideoRef.current.currentTime = pendingSeekRef.current;
@@ -159,9 +180,103 @@ export default function VideoPlayer() {
         playedAudioIdsRef.current.add(s.id);
       }
     });
-    
+
     lastGlobalTimeRef.current = globalTime;
   };
+
+  const playSubtitle = (sub: any) => {
+    let audio = audioRefs.current[sub.id];
+    if (!audio && sub.audioUrl) {
+      audio = new Audio(sub.audioUrl);
+      audio.preload = 'auto';
+      audio.preservesPitch = true;
+      audioRefs.current[sub.id] = audio;
+    }
+
+    if (audio && isPlayingRef.current) {
+      audio.volume = volume;
+      audio.currentTime = 0;
+
+      let rate = speechRate;
+      if (syncVoice && sub.audioDuration) {
+        const visualDur = Math.max(0.4, sub.end - sub.start);
+        // Calculate exact speed so speech finishes precisely with the character's mouth
+        const requiredRate = sub.audioDuration / visualDur;
+        rate = Math.min(Math.max(requiredRate, 0.88), 1.50);
+      }
+      audio.playbackRate = rate;
+
+      activeAudioIdRef.current = sub.id;
+      playingAudioRef.current = audio;
+
+      audio.play().catch(e => {
+        if (e.name === 'NotAllowedError') {
+          activeAudioIdRef.current = null;
+          playingAudioRef.current = null;
+          if (videoRef.current) videoRef.current.pause();
+        } else if (e.name !== 'AbortError' && e.name !== 'NotSupportedError') {
+          console.error(e);
+        }
+      });
+    }
+  };
+
+  const syncAudioWithVideo = () => {
+    if (!videoRef.current) return;
+    const time = videoRef.current.currentTime;
+
+    const currentVideo = playlist[currentIndex];
+    let globalTime = 0;
+    for (let i = 0; i < currentIndex; i++) {
+      const v = playlist[i];
+      const dur = durations[v.id] || 0;
+      globalTime += (v.trimEnd !== undefined && v.trimStart !== undefined) ? (v.trimEnd - v.trimStart) : dur;
+    }
+    globalTime += Math.max(0, time - (currentVideo?.trimStart || 0));
+
+    // Find the subtitle that should be speaking right now on this exact video frame
+    const activeSub = subtitles.find(
+      s => globalTime >= s.start && globalTime <= s.end && s.audioUrl
+    );
+
+    if (activeSub) {
+      if (activeAudioIdRef.current !== activeSub.id) {
+        // Character opens mouth! Start speaking on the exact video frame without lag
+        if (playingAudioRef.current && playingAudioRef.current !== audioRefs.current[activeSub.id]) {
+          playingAudioRef.current.pause();
+          playingAudioRef.current.currentTime = 0;
+          playingAudioRef.current = null;
+        }
+        playSubtitle(activeSub);
+      }
+    } else {
+      // Gap between character dialogue
+      if (
+        playingAudioRef.current &&
+        (playingAudioRef.current.ended || playingAudioRef.current.paused)
+      ) {
+        playingAudioRef.current = null;
+        activeAudioIdRef.current = null;
+      }
+    }
+  };
+
+  // High-precision 60fps frame synchronization loop (eliminates 250ms browser timeupdate lag)
+  useEffect(() => {
+    let animId: number;
+    const loop = () => {
+      if (isPlayingRef.current) {
+        syncAudioWithVideo();
+        animId = requestAnimationFrame(loop);
+      }
+    };
+    if (isPlaying) {
+      animId = requestAnimationFrame(loop);
+    }
+    return () => {
+      if (animId) cancelAnimationFrame(animId);
+    };
+  }, [isPlaying, currentIndex, playlist, durations, subtitles, syncVoice, speechRate, volume]);
 
   const handleTimeUpdate = () => {
     if (!videoRef.current) return;
@@ -190,77 +305,8 @@ export default function VideoPlayer() {
       }
     }
 
-    const prevTime = lastGlobalTimeRef.current;
     lastGlobalTimeRef.current = globalTime;
-    
-    // Protect against large jumps not caught by handleSeeking
-    const safePrevTime = (globalTime < prevTime || globalTime - prevTime > 1.0) ? globalTime : prevTime;
-
-    // Find the subtitle that should be speaking right now
-    let activeSub = subtitles.find(
-      s => globalTime >= s.start && globalTime <= s.end && s.audioUrl
-    );
-
-    // If timeupdate missed a very short subtitle, catch it!
-    if (!activeSub) {
-      const missedSubs = subtitles.filter(
-        s => s.start > safePrevTime && s.start <= globalTime && s.audioUrl
-      );
-      if (missedSubs.length > 0) {
-        activeSub = missedSubs[missedSubs.length - 1];
-      }
-    }
-
-    if (activeSub) {
-      if (activeAudioIdRef.current !== activeSub.id) {
-        // We no longer fade out or pause the previous audio. 
-        // Letting it finish naturally prevents the "choppy" cut-off sound.
-
-        const audio = audioRefs.current[activeSub.id];
-        if (audio && isPlaying) {
-          audio.volume = volume;
-          audio.currentTime = 0;
-          
-          let rate = speechRate;
-          // Dynamically speed up to fit visual slot, but clamp to 1.35x 
-          if (syncVoice && activeSub.audioDuration) {
-            const visualDur = activeSub.end - activeSub.start;
-            if (activeSub.audioDuration > visualDur) {
-               const requiredRate = activeSub.audioDuration / visualDur;
-               rate = Math.min(Math.max(requiredRate, speechRate), 2.0);
-            }
-          }
-          audio.playbackRate = rate;
-
-          // Set these FIRST so concurrent timeupdates don't spam play()
-          activeAudioIdRef.current = activeSub.id;
-          playingAudioRef.current = audio;
-
-          audio.play().catch(e => {
-            if (e.name === 'NotAllowedError') {
-               // Autoplay blocked by browser. Reset ref so it tries again when user clicks play.
-               activeAudioIdRef.current = null;
-               playingAudioRef.current = null;
-               // Pause the main video so the user realizes they need to click Play to start with sound
-               if (videoRef.current) {
-                 videoRef.current.pause();
-               }
-            } else if (e.name !== 'AbortError' && e.name !== 'NotSupportedError') {
-               console.error(e);
-            }
-          });
-        }
-      }
-    } else {
-      // No active subtitle — let current audio keep playing until it finishes naturally
-      if (
-        playingAudioRef.current &&
-        (playingAudioRef.current.ended || playingAudioRef.current.paused)
-      ) {
-        playingAudioRef.current = null;
-        activeAudioIdRef.current = null;
-      }
-    }
+    syncAudioWithVideo();
   };
 
   const handleEnded = () => {
@@ -284,8 +330,8 @@ export default function VideoPlayer() {
       }
     } else {
       videoRef.current.play();
-      if (bgVideoRef.current) bgVideoRef.current.play().catch(()=>{});
-      if (bgAudioRef.current) bgAudioRef.current.play().catch(()=>{});
+      if (bgVideoRef.current) bgVideoRef.current.play().catch(() => { });
+      if (bgAudioRef.current) bgAudioRef.current.play().catch(() => { });
       // Resume current audio if there is one and it's paused mid-clip
       if (
         playingAudioRef.current &&
@@ -301,7 +347,7 @@ export default function VideoPlayer() {
   };
 
   const totalDuration = playlist.reduce((sum, v) => sum + (durations[v.id] || 0), 0);
-  
+
   let globalCurrentTime = 0;
   // Ensure we don't go out of bounds if currentIndex is stale
   const safeCurrentIndex = Math.min(currentIndex, playlist.length);
@@ -314,15 +360,15 @@ export default function VideoPlayer() {
 
   const handleProgressClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!totalDuration) return;
-    
+
     const rect = e.currentTarget.getBoundingClientRect();
     const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const targetGlobalTime = pos * totalDuration;
-    
+
     let acc = 0;
     let targetIndex = 0;
     let targetLocalTime = 0;
-    
+
     for (let i = 0; i < playlist.length; i++) {
       const vDur = durations[playlist[i].id] || 0;
       if (acc + vDur >= targetGlobalTime || i === playlist.length - 1) {
@@ -332,7 +378,7 @@ export default function VideoPlayer() {
       }
       acc += vDur;
     }
-    
+
     if (targetIndex === currentIndex && videoRef.current) {
       videoRef.current.currentTime = targetLocalTime;
     } else {
@@ -362,7 +408,7 @@ export default function VideoPlayer() {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
-      
+
       if (e.code === 'Space') {
         e.preventDefault();
         togglePlay();
@@ -396,7 +442,7 @@ export default function VideoPlayer() {
           <Play className="w-5 h-5 text-[#00d2ff]" /> Video Preview
         </h2>
       </div>
-      
+
       <div className="hidden">
         {playlist.map(v => (
           <video key={`hidden-${v.id}`} src={v.url} onLoadedMetadata={(e) => handleMetadata(v.id, e)} />
@@ -406,46 +452,72 @@ export default function VideoPlayer() {
       <div className="bg-[#0a0a0a] rounded-xl border border-white/10 flex-1 relative min-h-0 overflow-hidden flex flex-col shadow-inner">
         <div className="flex-1 relative bg-[#0a0a0a] p-2 overflow-hidden flex items-center justify-center min-h-0 w-full h-full">
           {currentVideo ? (
-            <div 
-              className="relative bg-black overflow-hidden shadow-2xl ring-1 ring-white/10 flex items-center justify-center transition-all duration-300"
-              style={
-                aspectRatio === 'original'
-                  ? (videoDimensions 
-                      ? { aspectRatio: `${videoDimensions.w} / ${videoDimensions.h}`, width: '100%', maxHeight: '100%', height: 'auto' }
-                      : { width: '100%', height: '100%' })
-                  : { aspectRatio: aspectRatio.replace(':', '/'), width: '100%', maxHeight: '100%', height: 'auto' }
-              }
+            <div
+              className="relative overflow-hidden shadow-2xl ring-1 ring-white/10 flex items-center justify-center transition-all duration-300"
+              style={{
+                ...(aspectRatio === 'original'
+                  ? (videoDimensions
+                    ? { aspectRatio: `${videoDimensions.w} / ${videoDimensions.h}`, width: '100%', maxHeight: '100%', height: 'auto' }
+                    : { width: '100%', height: '100%' })
+                  : { aspectRatio: aspectRatio.replace(':', '/'), width: '100%', maxHeight: '100%', height: 'auto' }),
+                backgroundColor: videoBackground?.type === 'color' ? videoBackground.color : '#000000',
+                background: videoBackground?.type === 'gradient' ? videoBackground.gradient : undefined,
+              }}
             >
-              {aspectRatio !== 'original' && (
-                <video 
+              {(videoBackground?.type === 'blur' || (aspectRatio !== 'original' && videoBackground?.type !== 'color' && videoBackground?.type !== 'gradient')) && (
+                <video
                   ref={bgVideoRef}
                   key={`bg-${currentVideo.id}`}
-                  src={currentVideo.url} 
+                  src={currentVideo.url}
                   muted
                   playsInline
                   className="absolute inset-0 w-full h-full object-cover opacity-60 pointer-events-none z-0"
-                  style={{ filter: 'blur(25px)', transform: 'scale(1.1)' }}
+                  style={{ filter: `blur(${videoBackground?.blurAmount || 25}px)`, transform: 'scale(1.1)' }}
                 />
               )}
-              
-              <video 
+
+              <video
                 ref={videoRef}
-                key={currentVideo.id} 
-                src={currentVideo.url} 
+                key={currentVideo.id}
+                src={currentVideo.url}
                 autoPlay
                 muted={hasTTS}
                 onEnded={handleEnded}
                 onTimeUpdate={handleTimeUpdate}
                 onSeeking={handleSeeking}
-                onLoadedMetadata={handleMainVideoLoaded}
-                onPlay={() => { setIsPlaying(true); bgVideoRef.current?.play().catch(()=>{}); }}
-                onPause={() => { setIsPlaying(false); bgVideoRef.current?.pause(); }}
-                className="relative z-10 w-full h-full object-contain"
+                onLoadedMetadata={(e) => {
+                  handleMainVideoLoaded(e);
+                  if (currentVideo.speed) e.currentTarget.playbackRate = currentVideo.speed;
+                }}
+                onPlay={() => {
+                  setIsPlaying(true);
+                  if (currentVideo.speed && videoRef.current) {
+                    videoRef.current.playbackRate = currentVideo.speed;
+                  }
+                  bgVideoRef.current?.play().catch(() => { });
+                  if (playingAudioRef.current && playingAudioRef.current.paused && !playingAudioRef.current.ended) {
+                    playingAudioRef.current.play().catch(() => { });
+                  }
+                }}
+                onPause={() => {
+                  setIsPlaying(false);
+                  bgVideoRef.current?.pause();
+                  if (playingAudioRef.current && !playingAudioRef.current.paused) {
+                    playingAudioRef.current.pause();
+                  }
+                }}
+                style={{
+                  filter: `brightness(${currentVideo.brightness ?? 100}%) contrast(${currentVideo.contrast ?? 100}%) saturate(${currentVideo.saturation ?? 100}%)`,
+                  transform: `scaleX(${currentVideo.flipHorizontal ? -1 : 1}) rotate(${currentVideo.rotation ?? 0}deg)`,
+                  padding: `${videoPadding || 0}px`,
+                  transition: 'filter 0.2s ease, transform 0.2s ease',
+                }}
+                className={`relative z-10 w-full h-full ${videoFitMode === 'cover' ? 'object-cover' : 'object-contain'}`}
               />
-              
+
               {/* Overlays Container */}
               <div className="absolute inset-0 z-20 pointer-events-none">
-                
+
                 {/* Active B-Roll Overlay */}
                 {bRolls.map(broll => {
                   if (globalCurrentTime >= broll.start && globalCurrentTime <= broll.end) {
@@ -465,63 +537,63 @@ export default function VideoPlayer() {
 
                 {/* Cover Watermark Overlay */}
                 {coverWatermark?.enabled && (
-                  <div 
+                  <div
                     className="absolute bottom-0 left-0 right-0 bg-black/90"
                     style={{ height: `${coverWatermark.height}%` }}
                   />
                 )}
-                
+
                 {/* Live Subtitle Overlay */}
                 {showSubtitles && (
                   <div className="absolute inset-x-0 bottom-6 flex flex-col items-center justify-end px-4 sm:px-8 transition-opacity duration-300">
                     {subtitles.map(sub => {
-                    if (globalCurrentTime >= sub.start && globalCurrentTime <= sub.end) {
-                      const words = sub.text.split(' ');
-                      const duration = sub.end - sub.start;
-                      const timePerWord = duration / Math.max(words.length, 1);
-                      const timeElapsed = globalCurrentTime - sub.start;
-                      const currentWordIndex = Math.floor(timeElapsed / timePerWord);
+                      if (globalCurrentTime >= sub.start && globalCurrentTime <= sub.end) {
+                        const words = sub.text.split(' ');
+                        const duration = sub.end - sub.start;
+                        const timePerWord = duration / Math.max(words.length, 1);
+                        const timeElapsed = globalCurrentTime - sub.start;
+                        const currentWordIndex = Math.floor(timeElapsed / timePerWord);
 
-                      return (
-                        <div 
-                          key={sub.id} 
-                          className="font-medium text-center backdrop-blur-md max-w-[90%] whitespace-pre-wrap break-words border border-white/10 shadow-[0_4px_20px_rgba(0,0,0,0.5)] animate-in fade-in slide-in-from-bottom-2 duration-300 mb-2 font-sans tracking-wide"
-                          style={{
-                            backgroundColor: subtitleStyle?.backgroundColor || 'rgba(0,0,0,0.7)',
-                            fontSize: `${subtitleStyle?.fontSize || 24}px`,
-                            padding: '0.4em 0.8em',
-                            borderRadius: '0.5em',
-                            lineHeight: '1.4',
-                            wordBreak: 'break-word',
-                            overflowWrap: 'break-word'
-                          }}
-                        >
-                          {animatedSubtitles ? (
-                            words.map((word, i) => (
-                              <span 
-                                key={i} 
-                                style={{ 
-                                  color: i <= currentWordIndex ? (subtitleStyle?.textColor || '#ffffff') : 'rgba(255,255,255,0.4)',
-                                  transition: 'color 0.1s ease-in-out'
-                                }}
-                              >
-                                {word}{' '}
-                              </span>
-                            ))
-                          ) : (
-                            <span style={{ color: subtitleStyle?.textColor || '#ffffff' }}>{sub.text}</span>
-                          )}
-                        </div>
-                      );
-                    }
-                    return null;
-                  })}
-                </div>
-              )}
+                        return (
+                          <div
+                            key={sub.id}
+                            className="font-medium text-center backdrop-blur-md max-w-[90%] whitespace-pre-wrap break-words border border-white/10 shadow-[0_4px_20px_rgba(0,0,0,0.5)] animate-in fade-in slide-in-from-bottom-2 duration-300 mb-2 font-sans tracking-wide"
+                            style={{
+                              backgroundColor: subtitleStyle?.backgroundColor || 'rgba(0,0,0,0.7)',
+                              fontSize: `${subtitleStyle?.fontSize || 24}px`,
+                              padding: '0.4em 0.8em',
+                              borderRadius: '0.5em',
+                              lineHeight: '1.4',
+                              wordBreak: 'break-word',
+                              overflowWrap: 'break-word'
+                            }}
+                          >
+                            {animatedSubtitles ? (
+                              words.map((word, i) => (
+                                <span
+                                  key={i}
+                                  style={{
+                                    color: i <= currentWordIndex ? (subtitleStyle?.textColor || '#ffffff') : 'rgba(255,255,255,0.4)',
+                                    transition: 'color 0.1s ease-in-out'
+                                  }}
+                                >
+                                  {word}{' '}
+                                </span>
+                              ))
+                            ) : (
+                              <span style={{ color: subtitleStyle?.textColor || '#ffffff' }}>{sub.text}</span>
+                            )}
+                          </div>
+                        );
+                      }
+                      return null;
+                    })}
+                  </div>
+                )}
               </div>
               {/* Background Music Audio Element */}
               {bgMusicUrl && (
-                <audio 
+                <audio
                   ref={bgAudioRef}
                   src={bgMusicUrl}
                   loop
@@ -537,26 +609,26 @@ export default function VideoPlayer() {
         </div>
 
         <div className="bg-black/80 backdrop-blur-md border-t border-white/5 p-4 flex items-center gap-4 relative z-30">
-          <button 
+          <button
             onClick={togglePlay}
             disabled={!currentVideo}
             className="w-10 h-10 bg-white/10 hover:bg-white/20 disabled:opacity-30 disabled:hover:bg-white/10 rounded-full flex items-center justify-center text-white transition-all flex-shrink-0"
           >
             {isPlaying ? <Pause className="w-5 h-5 fill-current" /> : <Play className="w-5 h-5 fill-current" />}
           </button>
-          
+
           <div className="flex-1 flex items-center gap-2">
-            <div 
+            <div
               className="flex-1 h-2 py-2 flex items-center group cursor-pointer relative"
               onClick={handleProgressClick}
             >
               <div className="w-full h-1.5 bg-white/10 rounded-full relative overflow-hidden group-hover:bg-white/20 transition-colors">
-                <div 
-                  className="absolute top-0 left-0 h-full bg-gradient-to-r from-[#00d2ff] to-[#3a7bd5]" 
+                <div
+                  className="absolute top-0 left-0 h-full bg-gradient-to-r from-[#00d2ff] to-[#3a7bd5]"
                   style={{ width: totalDuration > 0 ? `${(globalCurrentTime / totalDuration) * 100}%` : '0%' }}
                 ></div>
               </div>
-              <div 
+              <div
                 className="absolute top-1/2 -translate-y-1/2 w-3.5 h-3.5 bg-white rounded-full opacity-0 group-hover:opacity-100 transition-opacity shadow-[0_0_10px_rgba(0,210,255,0.8)] border-2 border-[#00d2ff]"
                 style={{ left: totalDuration > 0 ? `calc(${(globalCurrentTime / totalDuration) * 100}% - 7px)` : '0%' }}
               ></div>
@@ -565,11 +637,11 @@ export default function VideoPlayer() {
               {formatTime(globalCurrentTime)} / {formatTime(totalDuration)}
             </div>
           </div>
-          
+
           <div className="flex items-center gap-3 flex-shrink-0">
             {/* CC Toggle Button */}
-            <button 
-              onClick={() => setShowSubtitles(!showSubtitles)} 
+            <button
+              onClick={() => setShowSubtitles(!showSubtitles)}
               disabled={!currentVideo}
               className={`px-2 py-1 rounded text-xs font-bold transition-all border ${showSubtitles ? 'bg-white/20 text-white border-white/30' : 'bg-transparent text-zinc-500 border-zinc-600 hover:text-zinc-300'} disabled:opacity-30`}
               title="Toggle Subtitles"
@@ -579,14 +651,14 @@ export default function VideoPlayer() {
             <button onClick={toggleMute} className="text-zinc-400 hover:text-white transition-colors">
               {volume === 0 ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
             </button>
-            <div 
+            <div
               className="w-24 h-2 py-2 flex items-center group cursor-pointer relative"
               onClick={handleVolumeClick}
             >
               <div className="w-full h-1.5 bg-white/10 rounded-full relative overflow-hidden group-hover:bg-white/20 transition-colors">
                 <div className="absolute top-0 left-0 h-full bg-gradient-to-r from-zinc-500 to-white" style={{ width: `${volume * 100}%` }}></div>
               </div>
-              <div 
+              <div
                 className="absolute top-1/2 -translate-y-1/2 w-3 h-3 bg-white rounded-full opacity-0 group-hover:opacity-100 transition-opacity shadow-sm"
                 style={{ left: `calc(${volume * 100}% - 6px)` }}
               ></div>

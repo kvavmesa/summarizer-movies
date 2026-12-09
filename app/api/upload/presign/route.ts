@@ -16,9 +16,18 @@ export async function POST(req: NextRequest) {
     const endpoint = process.env.S3_ENDPOINT;
     const bucket = process.env.S3_BUCKET_NAME;
 
-    if (!accessKeyId || !secretAccessKey || !bucket) {
-      console.error('Missing S3 credentials in environment variables.');
-      return NextResponse.json({ error: 'Storage is not configured on the server.' }, { status: 500 });
+    if (
+      !accessKeyId || 
+      !secretAccessKey || 
+      !bucket ||
+      accessKeyId === 'PUT_YOUR_KEY_HERE' ||
+      secretAccessKey === 'PUT_YOUR_SECRET_HERE'
+    ) {
+      return NextResponse.json({ 
+        success: false, 
+        configured: false, 
+        message: 'S3 credentials not configured. Local upload fallback active.' 
+      }, { status: 200 });
     }
 
     const s3Client = new S3Client({
