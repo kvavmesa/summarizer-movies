@@ -7,12 +7,12 @@ import { useVideoEditor, VideoFile } from '@/lib/VideoEditorContext';
 import VideoEditModal from './VideoEditModal';
 
 export default function MediaLibrary() {
-  const { 
-    videos, 
-    activeVideoId, 
-    setActiveVideoId, 
-    selectedVideoIds, 
-    toggleVideoSelection, 
+  const {
+    videos,
+    activeVideoId,
+    setActiveVideoId,
+    selectedVideoIds,
+    toggleVideoSelection,
     clearVideoSelection,
     addVideo,
     removeVideos,
@@ -86,7 +86,7 @@ export default function MediaLibrary() {
   const handleExport = async () => {
     const playlistIds = selectedVideoIds.length > 0 ? selectedVideoIds : (activeVideoId ? [activeVideoId] : []);
     const playlist = playlistIds.map(id => videos.find(v => v.id === id)).filter(Boolean) as typeof videos;
-    
+
     if (playlist.length === 0) {
       alert("Please select a video to export.");
       return;
@@ -121,14 +121,14 @@ export default function MediaLibrary() {
 
     const getTimestamp = () => {
       const d = new Date();
-      return `${d.getFullYear()}${(d.getMonth()+1).toString().padStart(2,'0')}${d.getDate().toString().padStart(2,'0')}_${d.getHours().toString().padStart(2,'0')}${d.getMinutes().toString().padStart(2,'0')}${d.getSeconds().toString().padStart(2,'0')}`;
+      return `${d.getFullYear()}${(d.getMonth() + 1).toString().padStart(2, '0')}${d.getDate().toString().padStart(2, '0')}_${d.getHours().toString().padStart(2, '0')}${d.getMinutes().toString().padStart(2, '0')}${d.getSeconds().toString().padStart(2, '0')}`;
     };
 
     const saveFile = async (fileUrl: string, name: string) => {
       const timestamp = getTimestamp();
       const cleanName = name.replace(/\.mp4$/i, '');
       const finalFileName = `exported_${cleanName}_${timestamp}.mp4`;
-      
+
       try {
         if (activeDirHandle) {
           const res = await fetch(fileUrl);
@@ -150,7 +150,66 @@ export default function MediaLibrary() {
       document.body.removeChild(a);
       return true;
     };
-    
+
+    const readNdjsonStream = async (
+      res: Response,
+      fallbackError: string,
+      onProgress: (percent: number) => void
+    ): Promise<string> => {
+      if (!res.ok) {
+        let serverMsg = `${fallbackError} (HTTP ${res.status})`;
+        try {
+          const text = await res.text();
+          if (text) {
+            try {
+              const json = JSON.parse(text);
+              serverMsg = json?.error || json?.message || serverMsg;
+            } catch {
+              serverMsg = text.slice(0, 300);
+            }
+          }
+        } catch { }
+        throw new Error(serverMsg);
+      }
+
+      if (!res.body) throw new Error("No response body");
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let finalUrl = '';
+      let done = false;
+
+      const processLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let data: any;
+        try {
+          data = JSON.parse(trimmed);
+        } catch {
+          return;
+        }
+        if (data.type === 'progress') onProgress(data.percent);
+        else if (data.type === 'done') finalUrl = data.url;
+        else if (data.type === 'error') throw new Error(data.message);
+      };
+
+      while (!done) {
+        const { value, done: readerDone } = await reader.read();
+        done = readerDone;
+        if (value) {
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() ?? '';
+          for (const line of lines) processLine(line);
+        }
+      }
+
+      if (buffer.trim()) processLine(buffer);
+      if (!finalUrl) throw new Error(`${fallbackError} (no output URL returned)`);
+      return finalUrl;
+    };
+
     try {
       if (exportMode === 'separate' && playlist.length > 1) {
         // Batch export one by one
@@ -158,11 +217,11 @@ export default function MediaLibrary() {
         for (let i = 0; i < playlist.length; i++) {
           const video = playlist[i];
           if (!video.file) continue;
-          
+
           const vDur = durations[video.id] || 0;
           const videoStartTime = accumulatedDuration;
           const videoEndTime = vDur > 0 ? videoStartTime + vDur : Number.MAX_SAFE_INTEGER;
-          
+
           // Slice and shift subtitles for this specific video
           const localSubtitles = subtitles
             .filter(sub => sub.start >= videoStartTime && sub.start < videoEndTime)
@@ -171,7 +230,7 @@ export default function MediaLibrary() {
               start: Math.max(0, sub.start - videoStartTime),
               end: Math.max(0, sub.end - videoStartTime)
             }));
-            
+
           accumulatedDuration += vDur;
 
           const formData = new FormData();
@@ -204,101 +263,50 @@ export default function MediaLibrary() {
           if (customWatermark) {
             formData.append('customWatermarkFile', customWatermark);
           }
-          
+
           const response = await fetch('/api/export', { method: 'POST', body: formData });
-          if (!response.ok) throw new Error(`Export failed for ${video.name}`);
-          if (!response.body) throw new Error("No response body");
-
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let done = false;
-          let finalUrl = '';
-
-          while (!done) {
-            const { value, done: readerDone } = await reader.read();
-            done = readerDone;
-            if (value) {
-              const chunk = decoder.decode(value, { stream: true });
-              const lines = chunk.split('\n').filter(Boolean);
-              for (const line of lines) {
-                try {
-                  const data = JSON.parse(line);
-                  if (data.type === 'progress') setExportProgress(data.percent);
-                  else if (data.type === 'done') finalUrl = data.url;
-                  else if (data.type === 'error') {
-                    throw new Error(data.message);
-                  }
-                } catch (e: any) {
-                  // Only rethrow if it's the explicit FFmpeg error we just created
-                  if (e.message && e.message !== "Unexpected end of JSON input" && !e.message.includes("JSON")) {
-                    throw e;
-                  }
-                }
-              }
-            }
-          }
-
-          if (!finalUrl) throw new Error("Export failed to return a URL");
+          const finalUrl = await readNdjsonStream(
+            response,
+            `Export failed for ${video.name}`,
+            (percent) => setExportProgress(percent)
+          );
           await saveFile(finalUrl, video.name);
         }
         alert("Batch export completed!");
       } else {
         // Single file or Merge mode
-        let targetVideoBlob: Blob;
         let exportName = playlist[0].name;
+        const formData = new FormData();
 
         if (playlist.length > 1) {
-          // Merge first
+          // Merge first on server, then reference merged server file directly via videoUrl (avoids downloading & re-uploading hundreds of MB)
           exportName = "merged_video.mp4";
           const mergeFormData = new FormData();
           for (const video of playlist) {
             if (video.file) {
               mergeFormData.append('videos', video.file, video.name);
               mergeFormData.append('trims', JSON.stringify({ start: video.trimStart, end: video.trimEnd }));
+              mergeFormData.append('edits', JSON.stringify({
+                brightness: video.brightness ?? 100,
+                contrast: video.contrast ?? 100,
+                saturation: video.saturation ?? 100,
+                flipHorizontal: !!video.flipHorizontal,
+                rotation: video.rotation ?? 0,
+                speed: video.speed ?? 1.0,
+                volume: video.volume ?? 100,
+              }));
             }
           }
           const mergeRes = await fetch('/api/video/merge-videos', { method: 'POST', body: mergeFormData });
-          
-          if (!mergeRes.body) throw new Error("No response body from merge");
-          const mergeReader = mergeRes.body.getReader();
-          const mergeDecoder = new TextDecoder();
-          let mergeDone = false;
-          let finalMergeUrl = '';
-
-          while (!mergeDone) {
-            const { value, done: readerDone } = await mergeReader.read();
-            mergeDone = readerDone;
-            if (value) {
-              const chunk = mergeDecoder.decode(value, { stream: true });
-              const lines = chunk.split('\n').filter(Boolean);
-              for (const line of lines) {
-                try {
-                  const data = JSON.parse(line);
-                  if (data.type === 'progress') {
-                    // Map 0-100% of merge to 0-50% overall
-                    setExportProgress(data.percent / 2);
-                  }
-                  else if (data.type === 'done') finalMergeUrl = data.url;
-                  else if (data.type === 'error') throw new Error(data.message);
-                } catch (e: any) {
-                  if (e.message && e.message !== "Unexpected end of JSON input" && !e.message.includes("JSON")) {
-                    throw e;
-                  }
-                }
-              }
-            }
-          }
-          
-          if (!finalMergeUrl) throw new Error("Merge failed to return a URL");
-
-          const mergedVideoRes = await fetch(finalMergeUrl);
-          targetVideoBlob = await mergedVideoRes.blob();
+          const finalMergeUrl = await readNdjsonStream(
+            mergeRes,
+            'Merge failed',
+            (percent) => setExportProgress(percent / 2)
+          );
+          formData.append('videoUrl', finalMergeUrl);
         } else {
-          targetVideoBlob = playlist[0].file!;
+          formData.append('video', playlist[0].file!, exportName);
         }
-
-        const formData = new FormData();
-        formData.append('video', targetVideoBlob, exportName);
         if (playlist.length === 1) {
           const video = playlist[0];
           formData.append('trimStart', (video.trimStart || 0).toString());
@@ -338,45 +346,13 @@ export default function MediaLibrary() {
         if (customWatermark) {
           formData.append('customWatermarkFile', customWatermark);
         }
-        
+
         const response = await fetch('/api/export', { method: 'POST', body: formData });
-        if (!response.ok) throw new Error('Export failed');
-        if (!response.body) throw new Error("No response body");
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let done = false;
-        let finalUrl = '';
-
-        while (!done) {
-          const { value, done: readerDone } = await reader.read();
-          done = readerDone;
-          if (value) {
-            const chunk = decoder.decode(value, { stream: true });
-            const lines = chunk.split('\n').filter(Boolean);
-            for (const line of lines) {
-              try {
-                const data = JSON.parse(line);
-                if (data.type === 'progress') {
-                  if (playlist.length > 1) {
-                    setExportProgress(50 + data.percent / 2);
-                  } else {
-                    setExportProgress(data.percent);
-                  }
-                }
-                else if (data.type === 'done') finalUrl = data.url;
-                else if (data.type === 'error') throw new Error(data.message);
-              } catch (e: any) {
-                // Only rethrow if it's the explicit FFmpeg error we just created
-                if (e.message && e.message !== "Unexpected end of JSON input" && !e.message.includes("JSON")) {
-                  throw e;
-                }
-              }
-            }
-          }
-        }
-
-        if (!finalUrl) throw new Error("Export failed to return a URL");
+        const finalUrl = await readNdjsonStream(
+          response,
+          'Export failed',
+          (percent) => setExportProgress(playlist.length > 1 ? 50 + percent / 2 : percent)
+        );
         await saveFile(finalUrl, exportName);
         alert("Video saved successfully!");
       }
@@ -401,7 +377,7 @@ export default function MediaLibrary() {
           </span>
         )}
       </div>
-      
+
       {/* List Area: Guaranteed visible height for video thumbnails */}
       <div className="h-36 min-h-[140px] max-h-44 bg-black/40 rounded-xl border border-white/5 overflow-y-auto p-2 custom-scrollbar shrink-0">
         {videos.length === 0 ? (
@@ -413,16 +389,16 @@ export default function MediaLibrary() {
           <div className="grid grid-cols-2 gap-2">
             {videos.map(video => {
               const isSelected = selectedVideoIds.includes(video.id);
-              
+
               return (
-                <button 
+                <button
                   key={video.id}
                   onClick={(e) => toggleSelection(video.id, e)}
                   className={`w-full aspect-video rounded-lg overflow-hidden border-2 relative transition-all duration-300 group
                     ${isSelected ? 'border-[#00d2ff] shadow-[0_0_15px_rgba(0,210,255,0.3)]' : 'border-transparent hover:border-zinc-700'}`}
                 >
                   <video src={`${video.url}#t=0.001`} preload="metadata" className="w-full h-full object-cover opacity-80 group-hover:opacity-100 transition-opacity" />
-                  
+
                   {/* Overlay icon */}
                   <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity">
                     <div className="w-9 h-9 rounded-full bg-white/10 backdrop-blur-md flex items-center justify-center border border-white/20">
@@ -432,21 +408,21 @@ export default function MediaLibrary() {
 
                   {/* Actions Top Right */}
                   <div className="absolute top-1 right-1 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                    <div 
+                    <div
                       onClick={(e) => { e.stopPropagation(); setEditVideoId(video.id); setEditModalTab('color'); }}
                       className="w-6 h-6 bg-black/70 hover:bg-[#00d2ff] hover:text-black rounded-md flex items-center justify-center text-white transition-colors cursor-pointer backdrop-blur-sm shadow-md"
                       title="Edit Video (កែពណ៌ ពន្លឺ ល្បឿន)"
                     >
                       <SlidersHorizontal className="w-3 h-3" />
                     </div>
-                    <div 
+                    <div
                       onClick={(e) => { e.stopPropagation(); setEditVideoId(video.id); setEditModalTab('trim'); }}
                       className="w-6 h-6 bg-black/70 hover:bg-[#00d2ff] hover:text-black rounded-md flex items-center justify-center text-white transition-colors cursor-pointer backdrop-blur-sm shadow-md"
                       title="Trim Video (កាត់តម្រឹម)"
                     >
                       <Scissors className="w-3 h-3" />
                     </div>
-                    <div 
+                    <div
                       onClick={(e) => { e.stopPropagation(); duplicateVideo(video.id); }}
                       className="w-6 h-6 bg-black/70 hover:bg-[#00d2ff] hover:text-black rounded-md flex items-center justify-center text-white transition-colors cursor-pointer backdrop-blur-sm shadow-md"
                       title="Duplicate Video"
@@ -454,7 +430,7 @@ export default function MediaLibrary() {
                       <Copy className="w-3 h-3" />
                     </div>
                   </div>
-                  
+
                   {/* Title Bar */}
                   <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-black/90 to-transparent p-1.5 pt-4 pointer-events-none">
                     <p className="text-white/90 text-[11px] font-medium truncate w-full text-left" title={video.name}>
@@ -477,7 +453,7 @@ export default function MediaLibrary() {
             <input type="file" multiple accept="video/mp4,video/webm" className="hidden" onChange={handleFileChange} />
           </label>
 
-          <button 
+          <button
             onClick={() => {
               const vidId = selectedVideoIds[0] || activeVideoId;
               if (vidId) {
@@ -493,7 +469,7 @@ export default function MediaLibrary() {
         </div>
 
         <div className="flex items-center justify-between px-1">
-          <button 
+          <button
             onClick={handleRemoveSelected}
             disabled={selectedVideoIds.length === 0}
             className="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-red-400 disabled:opacity-30 disabled:pointer-events-none transition-colors"
@@ -509,19 +485,19 @@ export default function MediaLibrary() {
 
         <div className="flex items-center justify-between px-1">
           <label className="flex items-center gap-1.5 cursor-pointer group">
-            <input 
-              type="checkbox" 
-              checked={burnSubtitles} 
+            <input
+              type="checkbox"
+              checked={burnSubtitles}
               onChange={(e) => setBurnSubtitles(e.target.checked)}
               className="w-3.5 h-3.5 rounded border-white/20 bg-black/40 text-[#00d2ff] focus:ring-[#00d2ff]/50 focus:ring-offset-0 cursor-pointer transition-colors"
             />
             <span className="text-[11px] text-zinc-300 group-hover:text-white transition-colors">Burn Subtitles</span>
           </label>
-          
+
           <label className="flex items-center gap-1.5 cursor-pointer group">
-            <input 
-              type="checkbox" 
-              checked={burnLogoWatermark} 
+            <input
+              type="checkbox"
+              checked={burnLogoWatermark}
               onChange={(e) => setBurnLogoWatermark(e.target.checked)}
               className="w-3.5 h-3.5 rounded border-white/20 bg-black/40 text-[#00d2ff] focus:ring-[#00d2ff]/50 focus:ring-offset-0 cursor-pointer transition-colors"
             />
@@ -556,27 +532,24 @@ export default function MediaLibrary() {
                 <button
                   type="button"
                   onClick={() => setVideoBackground(prev => ({ ...prev, type: 'color' }))}
-                  className={`px-2 py-0.5 text-[10px] font-medium rounded-md transition-all ${
-                    videoBackground.type === 'color' ? 'bg-[#00d2ff] text-black font-semibold' : 'text-zinc-400 hover:text-white'
-                  }`}
+                  className={`px-2 py-0.5 text-[10px] font-medium rounded-md transition-all ${videoBackground.type === 'color' ? 'bg-[#00d2ff] text-black font-semibold' : 'text-zinc-400 hover:text-white'
+                    }`}
                 >
                   Color
                 </button>
                 <button
                   type="button"
                   onClick={() => setVideoBackground(prev => ({ ...prev, type: 'blur' }))}
-                  className={`px-2 py-0.5 text-[10px] font-medium rounded-md transition-all ${
-                    videoBackground.type === 'blur' ? 'bg-[#00d2ff] text-black font-semibold' : 'text-zinc-400 hover:text-white'
-                  }`}
+                  className={`px-2 py-0.5 text-[10px] font-medium rounded-md transition-all ${videoBackground.type === 'blur' ? 'bg-[#00d2ff] text-black font-semibold' : 'text-zinc-400 hover:text-white'
+                    }`}
                 >
                   Blur
                 </button>
                 <button
                   type="button"
                   onClick={() => setVideoBackground(prev => ({ ...prev, type: 'gradient' }))}
-                  className={`px-2 py-0.5 text-[10px] font-medium rounded-md transition-all ${
-                    videoBackground.type === 'gradient' ? 'bg-[#00d2ff] text-black font-semibold' : 'text-zinc-400 hover:text-white'
-                  }`}
+                  className={`px-2 py-0.5 text-[10px] font-medium rounded-md transition-all ${videoBackground.type === 'gradient' ? 'bg-[#00d2ff] text-black font-semibold' : 'text-zinc-400 hover:text-white'
+                    }`}
                 >
                   Gradient
                 </button>
@@ -603,15 +576,14 @@ export default function MediaLibrary() {
                       type="button"
                       onClick={() => setVideoBackground(prev => ({ ...prev, color: item.hex }))}
                       style={{ backgroundColor: item.hex }}
-                      className={`w-5 h-5 rounded-md border transition-all ${
-                        videoBackground.color.toLowerCase() === item.hex.toLowerCase()
-                          ? 'border-[#00d2ff] scale-110 shadow-[0_0_8px_rgba(0,210,255,0.6)]'
-                          : 'border-white/20 hover:scale-105'
-                      }`}
+                      className={`w-5 h-5 rounded-md border transition-all ${videoBackground.color.toLowerCase() === item.hex.toLowerCase()
+                        ? 'border-[#00d2ff] scale-110 shadow-[0_0_8px_rgba(0,210,255,0.6)]'
+                        : 'border-white/20 hover:scale-105'
+                        }`}
                       title={item.name}
                     />
                   ))}
-                  
+
                   {/* Custom Color Input */}
                   <div className="relative flex items-center" title="Custom color picker">
                     <input
@@ -645,11 +617,10 @@ export default function MediaLibrary() {
                     type="button"
                     onClick={() => setVideoBackground(prev => ({ ...prev, gradient: g.val }))}
                     style={{ background: g.val }}
-                    className={`h-6 rounded-md border text-[9px] font-medium text-white shadow-sm transition-all truncate px-1 flex items-center justify-center ${
-                      videoBackground.gradient === g.val
-                        ? 'border-[#00d2ff] ring-1 ring-[#00d2ff] scale-105'
-                        : 'border-white/20 hover:border-white/40'
-                    }`}
+                    className={`h-6 rounded-md border text-[9px] font-medium text-white shadow-sm transition-all truncate px-1 flex items-center justify-center ${videoBackground.gradient === g.val
+                      ? 'border-[#00d2ff] ring-1 ring-[#00d2ff] scale-105'
+                      : 'border-white/20 hover:border-white/40'
+                      }`}
                   >
                     {g.name}
                   </button>
@@ -669,11 +640,10 @@ export default function MediaLibrary() {
                     key={b.label}
                     type="button"
                     onClick={() => setVideoBackground(prev => ({ ...prev, blurAmount: b.px }))}
-                    className={`flex-1 py-0.5 text-[10px] rounded-md border transition-all ${
-                      (videoBackground.blurAmount || 25) === b.px
-                        ? 'bg-[#00d2ff]/20 border-[#00d2ff] text-[#00d2ff] font-medium'
-                        : 'bg-black/40 border-white/10 text-zinc-400 hover:text-white'
-                    }`}
+                    className={`flex-1 py-0.5 text-[10px] rounded-md border transition-all ${(videoBackground.blurAmount || 25) === b.px
+                      ? 'bg-[#00d2ff]/20 border-[#00d2ff] text-[#00d2ff] font-medium'
+                      : 'bg-black/40 border-white/10 text-zinc-400 hover:text-white'
+                      }`}
                   >
                     {b.label}
                   </button>
@@ -701,11 +671,10 @@ export default function MediaLibrary() {
                     key={pad}
                     type="button"
                     onClick={() => setVideoPadding(pad)}
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition-colors ${
-                      videoPadding === pad 
-                        ? 'bg-[#00d2ff] text-black font-semibold' 
-                        : 'bg-black/40 text-zinc-400 hover:text-white'
-                    }`}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition-colors ${videoPadding === pad
+                      ? 'bg-[#00d2ff] text-black font-semibold'
+                      : 'bg-black/40 text-zinc-400 hover:text-white'
+                      }`}
                   >
                     {pad === 0 ? 'None' : `${pad}px`}
                   </button>
@@ -718,14 +687,14 @@ export default function MediaLibrary() {
 
       {/* Start Export Button & Progress Bar */}
       <div className="relative w-full shrink-0 pt-0.5">
-        <button 
+        <button
           onClick={handleExport}
           disabled={isExporting || !activeVideoId}
           className="w-full relative z-10 bg-gradient-to-r from-[#00d2ff] to-[#3a7bd5] hover:opacity-90 disabled:opacity-50 text-white font-semibold py-2.5 px-4 rounded-xl flex items-center justify-center gap-2 transition-all shadow-[0_0_20px_rgba(0,210,255,0.3)] overflow-hidden text-sm"
         >
           {isExporting ? (
             <>
-              <div 
+              <div
                 className="absolute left-0 top-0 bottom-0 bg-white/20 transition-all duration-300"
                 style={{ width: `${exportProgress}%` }}
               />
@@ -742,8 +711,8 @@ export default function MediaLibrary() {
 
       {/* Video Edit Modal */}
       {editVideoId && typeof document !== 'undefined' && createPortal(
-        <VideoEditModal 
-          video={videos.find(v => v.id === editVideoId)!} 
+        <VideoEditModal
+          video={videos.find(v => v.id === editVideoId)!}
           onClose={() => setEditVideoId(null)}
           initialTab={editModalTab}
         />,

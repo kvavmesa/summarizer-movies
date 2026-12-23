@@ -156,10 +156,21 @@ export default function SubtitleEditor() {
 
         allSubtitles.push(...shiftedSubs);
 
-        // Use durations from context if available. Fallback to 0 (which might cause overlap if metadata wasn't loaded)
-        // Usually, the video metadata should be loaded by the time they click transcribe.
-        const vDur = durations[video.id] || 0;
-        accumulatedTime += vDur;
+        let rawDur = durations[video.id] || 0;
+        if (!rawDur && video.url) {
+          rawDur = await new Promise<number>((resolve) => {
+            const probe = document.createElement('video');
+            probe.preload = 'metadata';
+            probe.onloadedmetadata = () => resolve(probe.duration || 0);
+            probe.onerror = () => resolve(0);
+            probe.src = video.url;
+          });
+        }
+        const trimS = video.trimStart || 0;
+        const trimE = video.trimEnd && video.trimEnd > trimS ? video.trimEnd : rawDur;
+        const clipSpd = video.speed || 1.0;
+        const effectiveDur = Math.max(0, (trimE - trimS) / clipSpd);
+        accumulatedTime += effectiveDur;
       }
 
       // Clear existing and add new

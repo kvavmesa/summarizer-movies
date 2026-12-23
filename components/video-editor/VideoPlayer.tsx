@@ -158,20 +158,34 @@ export default function VideoPlayer() {
     });
   };
 
+  const getClipDuration = (v: (typeof videos)[number]) => {
+    const rawDur = durations[v.id] || 0;
+    const start = v.trimStart || 0;
+    const end = v.trimEnd && v.trimEnd > start ? v.trimEnd : rawDur;
+    const spd = v.speed || 1.0;
+    return Math.max(0, (end - start) / spd);
+  };
+
+  const computeGlobalTime = (idx: number, localSec: number) => {
+    let globalTime = 0;
+    const limit = Math.min(idx, playlist.length);
+    for (let i = 0; i < limit; i++) {
+      if (playlist[i]) globalTime += getClipDuration(playlist[i]);
+    }
+    const cur = playlist[idx];
+    if (cur) {
+      const spd = cur.speed || 1.0;
+      globalTime += Math.max(0, localSec - (cur.trimStart || 0)) / spd;
+    }
+    return globalTime;
+  };
+
   const handleSeeking = (e: React.SyntheticEvent<HTMLVideoElement>) => {
     // Stop all audio immediately when user scrubs
     stopAllAudio();
     playedAudioIdsRef.current.clear();
 
-    const time = e.currentTarget.currentTime;
-    let globalTime = 0;
-    for (let i = 0; i < currentIndex; i++) {
-      const v = playlist[i];
-      const dur = durations[v.id] || 0;
-      globalTime += (v.trimEnd !== undefined && v.trimStart !== undefined) ? (v.trimEnd - v.trimStart) : dur;
-    }
-    const currentVideo = playlist[currentIndex];
-    globalTime += Math.max(0, time - (currentVideo?.trimStart || 0));
+    const globalTime = computeGlobalTime(currentIndex, e.currentTarget.currentTime);
 
     // Mark any subtitles that ended before this seek time as already played
     // so they don't get queued up and rapid-fired
@@ -223,16 +237,7 @@ export default function VideoPlayer() {
 
   const syncAudioWithVideo = () => {
     if (!videoRef.current) return;
-    const time = videoRef.current.currentTime;
-
-    const currentVideo = playlist[currentIndex];
-    let globalTime = 0;
-    for (let i = 0; i < currentIndex; i++) {
-      const v = playlist[i];
-      const dur = durations[v.id] || 0;
-      globalTime += (v.trimEnd !== undefined && v.trimStart !== undefined) ? (v.trimEnd - v.trimStart) : dur;
-    }
-    globalTime += Math.max(0, time - (currentVideo?.trimStart || 0));
+    const globalTime = computeGlobalTime(currentIndex, videoRef.current.currentTime);
 
     // Find the subtitle that should be speaking right now on this exact video frame
     const activeSub = subtitles.find(
@@ -290,13 +295,7 @@ export default function VideoPlayer() {
       return;
     }
 
-    let globalTime = 0;
-    for (let i = 0; i < currentIndex; i++) {
-      const v = playlist[i];
-      const dur = durations[v.id] || 0;
-      globalTime += (v.trimEnd !== undefined && v.trimStart !== undefined) ? (v.trimEnd - v.trimStart) : dur;
-    }
-    globalTime += Math.max(0, time - (currentVideo?.trimStart || 0));
+    const globalTime = computeGlobalTime(currentIndex, time);
 
     // Sync BG video
     if (bgVideoRef.current) {
@@ -346,17 +345,8 @@ export default function VideoPlayer() {
     setIsPlaying(!isPlaying);
   };
 
-  const totalDuration = playlist.reduce((sum, v) => sum + (durations[v.id] || 0), 0);
-
-  let globalCurrentTime = 0;
-  // Ensure we don't go out of bounds if currentIndex is stale
-  const safeCurrentIndex = Math.min(currentIndex, playlist.length);
-  for (let i = 0; i < safeCurrentIndex; i++) {
-    if (playlist[i]) {
-      globalCurrentTime += (durations[playlist[i].id] || 0);
-    }
-  }
-  globalCurrentTime += localTime;
+  const totalDuration = playlist.reduce((sum, v) => sum + getClipDuration(v), 0);
+  const globalCurrentTime = computeGlobalTime(currentIndex, localTime);
 
   const handleProgressClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!totalDuration) return;
@@ -370,10 +360,11 @@ export default function VideoPlayer() {
     let targetLocalTime = 0;
 
     for (let i = 0; i < playlist.length; i++) {
-      const vDur = durations[playlist[i].id] || 0;
+      const vDur = getClipDuration(playlist[i]);
       if (acc + vDur >= targetGlobalTime || i === playlist.length - 1) {
         targetIndex = i;
-        targetLocalTime = targetGlobalTime - acc;
+        const v = playlist[i];
+        targetLocalTime = (v.trimStart || 0) + (targetGlobalTime - acc) * (v.speed || 1.0);
         break;
       }
       acc += vDur;

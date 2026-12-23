@@ -65,7 +65,7 @@ export async function POST(req: NextRequest) {
     const openaiVoice = voice.includes('Sreymom') ? 'nova' : 'onyx';
 
     const { generateHash } = await import('@/lib/cache');
-    const inputHash = generateHash(text + voice + speed + '_tts_v4');
+    const inputHash = generateHash(text + voice + speed + '_tts_v5');
 
     let buffer: Buffer;
     const uploadDir = join(process.cwd(), 'public', 'uploads');
@@ -77,6 +77,11 @@ export async function POST(req: NextRequest) {
     const fs = require('fs');
     if (fs.existsSync(filePath)) {
       if (fs.statSync(filePath).size > 0) {
+        // Refresh mtime so active cached TTS clips are not removed by periodic cleanup
+        try {
+          const now = new Date();
+          fs.utimesSync(filePath, now, now);
+        } catch { }
         return NextResponse.json({ success: true, url: `/uploads/${fileName}`, cached: true });
       } else {
         fs.unlinkSync(filePath);
@@ -207,6 +212,11 @@ export async function POST(req: NextRequest) {
         await new Promise((resolve, reject) => {
           ffmpeg(filePath)
             .audioFilters([
+              // Strip Edge TTS ~200ms leading & ~800ms+ trailing digital silence while keeping mid-sentence pauses
+              'silenceremove=start_periods=1:start_duration=0:start_threshold=-50dB',
+              'areverse',
+              'silenceremove=start_periods=1:start_duration=0:start_threshold=-50dB',
+              'areverse',
               'highpass=f=80',                  // Remove low muddy rumble
               'bass=g=3:f=110:w=0.6',           // Subtle vocal warmth
               'treble=g=2:f=6000:w=0.5',        // Vocal clarity
@@ -218,10 +228,12 @@ export async function POST(req: NextRequest) {
             .on('error', (err) => reject(err));
         });
 
-        if (fs.existsSync(filePath)) {
-          fs.unlinkSync(filePath);
+        if (fs.existsSync(tempPath) && fs.statSync(tempPath).size > 200) {
+          if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+          fs.renameSync(tempPath, filePath);
+        } else {
+          try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch { }
         }
-        fs.renameSync(tempPath, filePath);
       } catch (filterErr: any) {
         console.warn('Could not apply studio filters, keeping original audio:', filterErr.message);
         try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch (e) { }

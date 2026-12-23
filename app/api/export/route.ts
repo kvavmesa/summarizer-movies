@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { writeFile, mkdir } from 'fs/promises';
-import { join, dirname } from 'path';
+import { join, resolve, sep } from 'path';
 import fs from 'fs';
 import { spawn } from 'child_process';
 import ffmpeg from 'fluent-ffmpeg';
@@ -128,54 +128,140 @@ const BPS = 2;     // bytes per s16le sample
  * Using a temp file (rather than piping stdout) avoids Windows
  * stdout-buffering issues that cause incomplete / truncated audio data.
  */
-async function decodeToPCM(audioPath: string, tempOutPath: string, atempo: number = 1.0): Promise<Buffer> {
+function capClipToMaxDuration(pcm: Buffer, maxDurationSec: number): Buffer {
+  if (pcm.length === 0 || maxDurationSec <= 0) {
+    return maxDurationSec <= 0 ? Buffer.alloc(0) : pcm;
+  }
+
+  const maxFrames = Math.floor(maxDurationSec * SR);
+  const currentFrames = Math.floor(pcm.length / (CH * BPS));
+  if (currentFrames <= maxFrames) {
+    return pcm;
+  }
+
+  const outBytes = maxFrames * CH * BPS;
+  const trimmed = Buffer.from(pcm.subarray(0, outBytes));
+  const samples = new Int16Array(trimmed.buffer, trimmed.byteOffset, maxFrames * CH);
+
+  // Smooth 25ms fade-out at handoff to next subtitle so there is zero click or double-voice overlap
+  const fadeFrames = Math.min(maxFrames, Math.floor(0.025 * SR));
+  const fadeStartFrame = maxFrames - fadeFrames;
+  for (let f = 0; f < fadeFrames; f++) {
+    const gain = 1 - f / fadeFrames;
+    const idx = (fadeStartFrame + f) * CH;
+    samples[idx] = Math.round(samples[idx] * gain);
+    samples[idx + 1] = Math.round(samples[idx + 1] * gain);
+  }
+
+  return trimmed;
+}
+
+function trimPcmSilence(pcm: Buffer): Buffer {
+  const totalSamples = Math.floor(pcm.length / BPS);
+  const totalFrames = Math.floor(totalSamples / CH);
+  if (totalFrames === 0) return pcm;
+
+  const samples = new Int16Array(pcm.buffer, pcm.byteOffset, totalSamples);
+  const threshold = 150;
+  let firstFrame = -1;
+  let lastFrame = -1;
+
+  for (let f = 0; f < totalFrames; f++) {
+    const l = Math.abs(samples[f * CH]);
+    const r = Math.abs(samples[f * CH + 1]);
+    if (l > threshold || r > threshold) {
+      if (firstFrame === -1) firstFrame = f;
+      lastFrame = f;
+    }
+  }
+
+  // All digital silence (e.g. punctuation-only 0.3s silent MP3) -> keep intact
+  if (firstFrame === -1) return pcm;
+
+  // Keep a 10ms cushion at both ends so initial/final consonants are never clipped
+  const padFrames = Math.floor(0.01 * SR);
+  const startFrame = Math.max(0, firstFrame - padFrames);
+  const endFrame = Math.min(totalFrames, lastFrame + 1 + padFrames);
+
+  const byteStart = startFrame * CH * BPS;
+  const byteEnd = endFrame * CH * BPS;
+  return pcm.subarray(byteStart, byteEnd);
+}
+
+async function decodeToPCM(
+  audioPath: string,
+  tempOutPath: string,
+  atempo: number = 1.0,
+  trimSilence: boolean = true
+): Promise<{ pcm: Buffer; found: boolean }> {
   if (!ffmpegStatic) throw new Error('ffmpeg-static not found');
 
-  if (!fs.existsSync(audioPath)) {
+  try {
+    const fileStat = await fs.promises.stat(audioPath);
+    if (fileStat.size === 0) {
+      console.warn(`Audio file is 0 bytes, returning empty buffer for: ${audioPath}`);
+      return { pcm: Buffer.alloc(0), found: false };
+    }
+  } catch {
     console.warn(`Audio file not found, returning empty buffer for: ${audioPath}`);
-    return Buffer.alloc(0);
-  }
-  if (fs.statSync(audioPath).size === 0) {
-    console.warn(`Audio file is 0 bytes, returning empty buffer for: ${audioPath}`);
-    return Buffer.alloc(0);
+    return { pcm: Buffer.alloc(0), found: false };
   }
 
-  await new Promise<void>((resolve, reject) => {
-    const args = [
-      '-y', '-i', audioPath,
-      '-vn',                    // no video
-    ];
+  try {
+    const stderrLog = await new Promise<string>((resolve, reject) => {
+      const args = [
+        '-y', '-i', audioPath,
+        '-vn',                    // no video
+      ];
 
-    // Match the exact same tempo range as the browser preview (0.85x to 1.50x)
-    if (Math.abs(atempo - 1.0) > 0.02) {
-      const safeTempo = Math.max(0.85, Math.min(1.50, atempo));
-      args.push('-af', `atempo=${safeTempo.toFixed(3)}`);
+      if (Math.abs(atempo - 1.0) > 0.02) {
+        const safeTempo = Math.max(0.50, Math.min(2.00, atempo));
+        args.push('-af', `atempo=${safeTempo.toFixed(3)}`);
+      }
+
+      args.push(
+        '-acodec', 'pcm_s16le',
+        '-ar', String(SR),
+        '-ac', String(CH),
+        '-f', 's16le',
+        tempOutPath
+      );
+
+      const proc = spawn(ffmpegStatic!, args);
+      let stderrOutput = '';
+      proc.stderr.on('data', (d) => { stderrOutput += d.toString(); }); // capture FFmpeg logs
+      proc.on('close', (code) => {
+        if (code === 0) resolve(stderrOutput);
+        else reject(new Error(`FFmpeg decode exited ${code}: ${audioPath}\nDetails: ${stderrOutput}`));
+      });
+      proc.on('error', reject);
+    });
+
+    const rawBuffer = await fs.promises.readFile(tempOutPath);
+    fs.promises.unlink(tempOutPath).catch(() => {});
+    if (rawBuffer.length === 0) return { pcm: rawBuffer, found: true };
+
+    // Align to stereo 16-bit sample boundaries without cutting off speech endings
+    const alignedLength = rawBuffer.length - (rawBuffer.length % (CH * BPS));
+    const alignedBuf = Buffer.from(rawBuffer.buffer, rawBuffer.byteOffset, alignedLength);
+
+    // FFmpeg -ac 2 attenuates 1ch mono TTS by -3.01dB (1/sqrt(2)); restore 0dB parity with Studio browser <audio>
+    if (/Audio:[^\r\n]*\bmono\b/i.test(stderrLog)) {
+      const samples = new Int16Array(alignedBuf.buffer, alignedBuf.byteOffset, alignedLength / BPS);
+      for (let i = 0; i < samples.length; i++) {
+        const scaled = Math.round(samples[i] * Math.SQRT2);
+        samples[i] = scaled > 32767 ? 32767 : scaled < -32768 ? -32768 : scaled;
+      }
     }
 
-    args.push(
-      '-acodec', 'pcm_s16le',
-      '-ar', String(SR),
-      '-ac', String(CH),
-      '-f', 's16le',
-      tempOutPath
-    );
-
-    const proc = spawn(ffmpegStatic!, args);
-    let stderrOutput = '';
-    proc.stderr.on('data', (d) => { stderrOutput += d.toString(); }); // capture FFmpeg logs
-    proc.on('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`FFmpeg decode exited ${code}: ${audioPath}\nDetails: ${stderrOutput}`));
-    });
-    proc.on('error', reject);
-  });
-
-  const rawBuffer = await fs.promises.readFile(tempOutPath);
-  if (rawBuffer.length === 0) return rawBuffer;
-
-  // Align to stereo 16-bit sample boundaries without cutting off speech endings
-  const alignedLength = rawBuffer.length - (rawBuffer.length % (CH * BPS));
-  return Buffer.from(rawBuffer.buffer, rawBuffer.byteOffset, alignedLength);
+    return {
+      pcm: trimSilence ? trimPcmSilence(alignedBuf) : alignedBuf,
+      found: true,
+    };
+  } catch (err: any) {
+    console.warn(`Skipping unreadable TTS audio ${audioPath}:`, err?.message || err);
+    return { pcm: Buffer.alloc(0), found: false };
+  }
 }
 
 /** Build a minimal 44-byte WAV header for s16le stereo 48 kHz PCM. */
@@ -208,11 +294,17 @@ function buildWavHeader(numFrames: number): Buffer {
  * Clips are NOT trimmed — they play to their natural end.  If two clips
  * overlap, their samples are simply summed (louder, but never choppy).
  */
-function mixClipsToWav(clips: Array<{ pcm: Buffer; startSec: number }>): Buffer {
+function mixClipsToWav(clips: Array<{ pcm: Buffer; startSec: number }>): {
+  buffer: Buffer;
+  hasAudibleAudio: boolean;
+} {
   if (clips.length === 0) {
     // Return 1 second of silence so the encoder doesn't complain
     const frames = SR;
-    return Buffer.concat([buildWavHeader(frames), Buffer.alloc(frames * CH * BPS, 0)]);
+    return {
+      buffer: Buffer.concat([buildWavHeader(frames), Buffer.alloc(frames * CH * BPS, 0)]),
+      hasAudibleAudio: false,
+    };
   }
 
   // Find the total output length (in Int16 units = frames × channels)
@@ -221,6 +313,14 @@ function mixClipsToWav(clips: Array<{ pcm: Buffer; startSec: number }>): Buffer 
     const startInt16 = Math.max(0, Math.floor(clip.startSec * SR) * CH);
     const clipInt16 = Math.floor(clip.pcm.length / BPS);
     totalInt16 = Math.max(totalInt16, startInt16 + clipInt16);
+  }
+
+  if (totalInt16 === 0) {
+    const frames = SR;
+    return {
+      buffer: Buffer.concat([buildWavHeader(frames), Buffer.alloc(frames * CH * BPS, 0)]),
+      hasAudibleAudio: false,
+    };
   }
 
   // Accumulate in Float32 to avoid intermediate clipping
@@ -238,13 +338,16 @@ function mixClipsToWav(clips: Array<{ pcm: Buffer; startSec: number }>): Buffer 
     }
   }
 
-  // Clamp to Int16 range
+  // Clamp to Int16 range and detect whether any audible (non-zero) audio is present
   const out16 = new Int16Array(totalInt16);
+  let hasAudibleAudio = false;
   for (let i = 0; i < acc.length; i++) {
     let val = acc[i];
     if (val > 32767) val = 32767;
     else if (val < -32768) val = -32768;
-    out16[i] = val;
+    const rounded = val | 0;
+    out16[i] = rounded;
+    if (rounded !== 0) hasAudibleAudio = true;
   }
 
   const numFrames = Math.floor(totalInt16 / CH);
@@ -253,20 +356,24 @@ function mixClipsToWav(clips: Array<{ pcm: Buffer; startSec: number }>): Buffer 
   // Fast creation of Buffer from TypedArray's underlying ArrayBuffer
   const pcmBuf = Buffer.from(out16.buffer, out16.byteOffset, out16.byteLength);
 
-  return Buffer.concat([header, pcmBuf]);
+  return {
+    buffer: Buffer.concat([header, pcmBuf]),
+    hasAudibleAudio,
+  };
 }
 
 
 export async function POST(req: NextRequest) {
   try {
     const formData = await req.formData();
-    const videoFile = formData.get('video') as File;
+    const videoFile = formData.get('video') as File | null;
+    const videoUrlParam = (formData.get('videoUrl') as string) || '';
     const subtitlesJson = formData.get('subtitles') as string;
     const subtitleStyleJson = formData.get('subtitleStyle') as string;
     const burnSubtitlesStr = formData.get('burnSubtitles') as string;
     const burnSubtitles = burnSubtitlesStr === 'false' ? false : true;
 
-    if (!videoFile) {
+    if (!videoFile && !videoUrlParam) {
       return NextResponse.json({ error: 'No video file provided' }, { status: 400 });
     }
 
@@ -312,22 +419,39 @@ export async function POST(req: NextRequest) {
     await mkdir(tempDir, { recursive: true });
     await mkdir(outputDir, { recursive: true });
 
-    // Trigger cleanup in background (do not await)
+    // Trigger serialized cleanup in background for temp/exports only (do not wipe uploads during active export)
     cleanupOldFiles(tempDir, 2).catch(console.error);
     cleanupOldFiles(outputDir, 2).catch(console.error);
 
     const uploadDir = join(process.cwd(), 'public', 'uploads');
-    cleanupOldFiles(uploadDir, 24).catch(console.error);
 
     const uuid = crypto.randomUUID();
-    const inputVideoPath = join(tempDir, `${uuid}_input.mp4`);
     const srtPath = join(tempDir, `${uuid}_subs.srt`);
     const outputFileName = `${uuid}_exported.mp4`;
     const outputPath = join(outputDir, outputFileName);
 
-    // Save video file
-    const videoBuffer = Buffer.from(await videoFile.arrayBuffer());
-    await writeFile(inputVideoPath, videoBuffer);
+    let inputVideoPath = join(tempDir, `${uuid}_input.mp4`);
+    let shouldDeleteInputVideo = true;
+
+    if (videoUrlParam) {
+      const cleanRel = videoUrlParam.replace(/^\/+/, '');
+      const candidatePath = resolve(process.cwd(), 'public', cleanRel);
+      const allowedRoot = resolve(uploadDir) + sep;
+      if (candidatePath.startsWith(allowedRoot) && fs.existsSync(candidatePath)) {
+        inputVideoPath = candidatePath;
+        shouldDeleteInputVideo = false;
+      } else if (!videoFile) {
+        return NextResponse.json({ error: 'Merged video file not found on server.' }, { status: 400 });
+      }
+    }
+
+    if (shouldDeleteInputVideo) {
+      if (!videoFile) {
+        return NextResponse.json({ error: 'No video file provided' }, { status: 400 });
+      }
+      const videoBuffer = Buffer.from(await videoFile.arrayBuffer());
+      await writeFile(inputVideoPath, videoBuffer);
+    }
 
     // Save Subtitles (SRT or ASS depending on animated mode)
     let subtitleFilePath = srtPath;
@@ -397,11 +521,7 @@ export async function POST(req: NextRequest) {
       command = command.setDuration(trimEnd - trimStart);
     }
 
-    let outputOptions = [
-      '-c:v libx264',
-      '-preset ultrafast', // Use ultrafast to prioritize export speed
-      '-crf 23'
-    ];
+    let outputOptions: string[] = [];
 
     let complexFilters: string[] = [];
     let currentV = '[0:v]';
@@ -418,8 +538,16 @@ export async function POST(req: NextRequest) {
     const videoFlipH = formData.get('videoFlipH') === 'true';
     const videoRotationStr = formData.get('videoRotation') as string;
     const videoRotation = videoRotationStr ? parseInt(videoRotationStr, 10) : 0;
+    const videoSpeedStr = formData.get('videoSpeed') as string;
+    const videoSpeed = videoSpeedStr ? Math.max(0.25, Math.min(4.0, parseFloat(videoSpeedStr))) : 1.0;
 
     const origVideoFilters: string[] = [];
+    if (trimStart > 0 || Math.abs(videoSpeed - 1.0) > 0.01) {
+      origVideoFilters.push('setpts=PTS-STARTPTS');
+    }
+    if (Math.abs(videoSpeed - 1.0) > 0.01) {
+      origVideoFilters.push(`setpts=PTS/${videoSpeed.toFixed(4)}`);
+    }
     if (videoFlipH) {
       origVideoFilters.push('hflip');
     }
@@ -553,19 +681,46 @@ export async function POST(req: NextRequest) {
       currentV = nextV;
     }
 
+    const hasVideoTrim = trimStart > 0 || (trimEnd > 0 && trimEnd > trimStart);
     if (currentV !== '[0:v]') {
-      outputOptions.push('-map', currentV);
+      outputOptions.push(
+        '-map', currentV,
+        '-c:v', 'libx264',
+        '-preset', 'ultrafast',
+        '-crf', '23',
+        '-threads', '0',
+        '-movflags', '+faststart'
+      );
+    } else if (!hasVideoTrim) {
+      // Zero video filters or trims active -> instant stream copy (no CPU re-encode!)
+      outputOptions.push(
+        '-map', '0:v',
+        '-c:v', 'copy',
+        '-movflags', '+faststart'
+      );
     } else {
-      outputOptions.push('-map', '0:v');
+      outputOptions.push(
+        '-map', '0:v',
+        '-c:v', 'libx264',
+        '-preset', 'ultrafast',
+        '-crf', '23',
+        '-threads', '0',
+        '-movflags', '+faststart'
+      );
     }
-
 
     const syncVoiceStr = formData.get('syncVoice') as string;
     const syncVoice = syncVoiceStr === 'true';
 
+    const tempSessionFiles: string[] = [srtPath];
+    if (shouldDeleteInputVideo) tempSessionFiles.push(inputVideoPath);
+    let hasAudibleMixedTrack = false;
+
     if (hasTTS || hasSFX) {
       const mixedAudioPath = join(tempDir, `${uuid}_mixed_audio.wav`);
+      tempSessionFiles.push(mixedAudioPath);
       const clips: Array<{ pcm: Buffer; startSec: number }> = [];
+      let foundTtsFiles = 0;
 
       if (hasTTS) {
         // Deduplicate subtitles to prevent echoing/repeating the same script
@@ -580,43 +735,83 @@ export async function POST(req: NextRequest) {
         }
 
         const sortedTts = [...uniqueTts].sort((a, b) => a.start - b.start);
-        let lastAudioEnd = -Infinity; // Track the end time of the last audio to prevent heavy collision
+        const speechRateStr = formData.get('speechRate') as string;
+        const speechRate = speechRateStr ? parseFloat(speechRateStr) : 1.0;
+
+        // Decode all TTS clips with bounded parallelism (8 concurrent FFmpeg workers)
+        const decodedResults = new Array<{ pcm: Buffer; found: boolean }>(sortedTts.length);
+        const TTS_DECODE_CONCURRENCY = 8;
+        for (let batchStart = 0; batchStart < sortedTts.length; batchStart += TTS_DECODE_CONCURRENCY) {
+          const batchSlice = sortedTts.slice(batchStart, batchStart + TTS_DECODE_CONCURRENCY);
+          const batchResults = await Promise.all(
+            batchSlice.map((sub, offset) => {
+              const clipIdx = batchStart + offset;
+              let audioFileName = '';
+              if (sub.audioUrl.includes('?file=')) {
+                audioFileName = sub.audioUrl.split('?file=')[1];
+              } else {
+                audioFileName = sub.audioUrl.split('/').pop() || '';
+              }
+              try { audioFileName = decodeURIComponent(audioFileName); } catch {}
+              const audioPath = join(uploadDir, audioFileName);
+
+              const visualDur = Math.max(0.4, sub.end - sub.start);
+              let atempo = speechRate;
+              if (syncVoice && sub.audioDuration && sub.audioDuration > 0) {
+                const requiredRate = sub.audioDuration / visualDur;
+                atempo = Math.min(Math.max(requiredRate, 0.88), 1.50);
+              }
+
+              const tempPcmPath = join(tempDir, `${uuid}_pcm_${clipIdx}.wav`);
+              return decodeToPCM(audioPath, tempPcmPath, atempo);
+            })
+          );
+          for (let offset = 0; offset < batchResults.length; offset++) {
+            decodedResults[batchStart + offset] = batchResults[offset];
+          }
+        }
 
         for (let clipIdx = 0; clipIdx < sortedTts.length; clipIdx++) {
           const sub = sortedTts[clipIdx];
-
-          let audioFileName = '';
-          if (sub.audioUrl.includes('?file=')) {
-            audioFileName = sub.audioUrl.split('?file=')[1];
-          } else {
-            audioFileName = sub.audioUrl.split('/').pop() || '';
-          }
-          try { audioFileName = decodeURIComponent(audioFileName); } catch (e) { }
-          const audioPath = join(process.cwd(), 'public', 'uploads', audioFileName);
-
-          const speechRateStr = formData.get('speechRate') as string;
-          const speechRate = speechRateStr ? parseFloat(speechRateStr) : 1.0;
-
-          // Determine the visual duration of the character's mouth/gesture
-          const visualDur = Math.max(0.4, sub.end - sub.start);
-
-          let atempo = speechRate;
-          if (syncVoice && sub.audioDuration && sub.audioDuration > 0.3) {
-            const requiredRate = sub.audioDuration / visualDur;
-            // Adaptive lip-sync speedup/slowdown so dialogue completes with the character's mouth
-            atempo = Math.min(Math.max(requiredRate, 0.88), 1.50);
-          }
-
-          const tempPcmPath = join(tempDir, `${uuid}_pcm_${clipIdx}.wav`);
-          let pcm = await decodeToPCM(audioPath, tempPcmPath, atempo);
-
-          const durationSec = (pcm.length / BPS) / CH / SR;
+          const decoded = decodedResults[clipIdx];
+          if (decoded.found) foundTtsFiles++;
 
           // Frame-accurate sync: Always lock audio start time to the character's lips
           const actualStart = Math.max(0, sub.start);
+          let clipPcm = decoded.pcm;
 
-          clips.push({ pcm, startSec: actualStart });
-          lastAudioEnd = actualStart + durationSec;
+          // Match Studio preview: stop previous dialogue cleanly right before the next cue starts (zero double-voice overlap)
+          if (clipIdx < sortedTts.length - 1 && clipPcm.length > 0) {
+            const nextStart = Math.max(0, sortedTts[clipIdx + 1].start);
+            const maxAllowedSec = nextStart - actualStart;
+            clipPcm = capClipToMaxDuration(clipPcm, maxAllowedSec);
+          }
+
+          if (clipPcm.length > 0) {
+            clips.push({ pcm: clipPcm, startSec: actualStart });
+          }
+        }
+
+        if (sortedTts.length > 0 && foundTtsFiles === 0) {
+          // Clean up temp files created so far before returning actionable error
+          const toDelete = [
+            ...(shouldDeleteInputVideo ? [inputVideoPath] : []),
+            subtitleFilePath,
+            bgMusicPath,
+            ...downloadedBRolls.map((b: any) => b.localPath),
+          ];
+          for (const f of toDelete) {
+            if (f) fs.promises.unlink(f).catch(() => {});
+          }
+          if (burnLogoWatermark && activeWatermarkPath.startsWith(tempDir)) {
+            fs.promises.unlink(activeWatermarkPath).catch(() => { });
+          }
+          return NextResponse.json(
+            {
+              error: `រកមិនឃើញឯកសារសំឡេង TTS នៅលើ Server ទេ (0/${sortedTts.length} ឯកសារ)។ សូមចុចប៊ូតុង "TTS" ដើម្បីបង្កើតសំឡេងឡើងវិញ មុននឹង Export!`
+            },
+            { status: 400 }
+          );
         }
       }
 
@@ -624,15 +819,17 @@ export async function POST(req: NextRequest) {
         const whooshPath = join(process.cwd(), 'public', 'whoosh.wav');
         if (fs.existsSync(whooshPath)) {
           const whooshPcmPath = join(tempDir, `${uuid}_whoosh_pcm.wav`);
-          const whooshPcm = await decodeToPCM(whooshPath, whooshPcmPath, 1.0);
+          const whooshDecoded = await decodeToPCM(whooshPath, whooshPcmPath, 1.0, false);
+          if (whooshDecoded.found) tempSessionFiles.push(whooshPcmPath);
           for (const broll of bRolls) {
-            clips.push({ pcm: whooshPcm, startSec: broll.start });
+            clips.push({ pcm: whooshDecoded.pcm, startSec: broll.start });
           }
         }
       }
 
-      const wavBuffer = await mixClipsToWav(clips);
-      await writeFile(mixedAudioPath, wavBuffer);
+      const mixResult = mixClipsToWav(clips);
+      hasAudibleMixedTrack = mixResult.hasAudibleAudio;
+      await writeFile(mixedAudioPath, mixResult.buffer);
 
       const mixedInputIndex = inputIndex++;
       command = command.input(mixedAudioPath);
@@ -651,6 +848,7 @@ export async function POST(req: NextRequest) {
         // Mix original audio with SFX without lowering volume
         complexFilters.push(`${currentA}[${sfxAudioIndex}:a]amix=inputs=2:duration=first:dropout_transition=2:normalize=0${nextA}`);
         currentA = nextA;
+        hasAudibleMixedTrack = true;
       }
     }
 
@@ -663,13 +861,17 @@ export async function POST(req: NextRequest) {
       // Keep full TTS speech volume without cutting in half (normalize=0)
       complexFilters.push(`${currentA}[bg_vol]amix=inputs=2:duration=first:dropout_transition=2:normalize=0${nextA}`);
       currentA = nextA;
+      hasAudibleMixedTrack = true;
     }
 
     if (currentA !== '[0:a]') {
-      // Apply professional Studio Mastering on the master audio track (Broadcast standard -16 LUFS, zero distortion)
-      const masteredA = `[a${++filterIndex}]`;
-      complexFilters.push(`${currentA}loudnorm=I=-16:TP=-1.5:LRA=11${masteredA}`);
-      currentA = masteredA;
+      // TTS clips are already studio-mastered in /api/ai/tts (-16 LUFS, EQ, compressor).
+      // Avoid running loudnorm a second time (which pumps volume across silent gaps); only apply a peak safety limiter when mixing BG music or SFX.
+      if (hasAudibleMixedTrack && (bgMusicPath || (!hasTTS && hasSFX))) {
+        const masteredA = `[a${++filterIndex}]`;
+        complexFilters.push(`${currentA}alimiter=limit=0.95:attack=5:release=50${masteredA}`);
+        currentA = masteredA;
+      }
 
       // If currentA is a raw stream like '[2:a]', we need to strip the brackets for the -map argument
       if (currentA.startsWith('[') && currentA.endsWith(']') && currentA.includes(':')) {
@@ -688,6 +890,20 @@ export async function POST(req: NextRequest) {
     if (complexFilters.length > 0) {
       command = command.complexFilter(complexFilters);
     }
+
+    if (subtitleFilePath !== srtPath) tempSessionFiles.push(subtitleFilePath);
+    if (bgMusicPath) tempSessionFiles.push(bgMusicPath);
+    if (burnLogoWatermark && activeWatermarkPath.startsWith(tempDir)) tempSessionFiles.push(activeWatermarkPath);
+    for (const broll of downloadedBRolls) {
+      if (broll.localPath) tempSessionFiles.push(broll.localPath);
+    }
+
+    const cleanupSessionTemp = () => {
+      for (const f of tempSessionFiles) {
+        if (f) fs.promises.unlink(f).catch(() => { });
+      }
+      cleanupOldFiles(uploadDir, 24, { ttsMaxAgeHours: 168 }).catch(console.error);
+    };
 
     const stream = new ReadableStream({
       start(controller) {
@@ -718,10 +934,12 @@ export async function POST(req: NextRequest) {
             }
           })
           .on('end', () => {
+            cleanupSessionTemp();
             safeEnqueue({ type: 'done', url: `/exports/${outputFileName}` });
             safeClose();
           })
           .on('error', (err: any, stdout: any, stderr: any) => {
+            cleanupSessionTemp();
             console.error("FFmpeg error:", err);
             console.error("FFmpeg stderr:", stderr);
             const detailedError = `${err.message}\nDetails: ${stderr || 'None'}`;
