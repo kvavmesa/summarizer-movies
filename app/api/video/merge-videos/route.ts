@@ -313,17 +313,45 @@ export async function POST(req: NextRequest) {
         let totalExpectedDuration = 0;
 
         if (fastCopy) {
-          // Fast zero-reencode concat when every stream spec (codec, size, fps, tbn, audio) matches identically
+          // Fast zero-reencode video stream copy via concat demuxer, while decoding & normalizing
+          // each clip's audio stream independently (never -c:a copy across MP4s, whose differing AAC extradata causes mid-video decoder errors).
           const listContent = tempFiles
             .map((f) => `file '${f.replace(/\\/g, '/')}'`)
             .join('\n');
           fs.writeFileSync(listPath, listContent);
           totalExpectedDuration = probedClips.reduce((sum, c) => sum + (c.duration || 0), 0);
 
-          command
-            .input(listPath)
-            .inputOptions(['-f', 'concat', '-safe', '0'])
-            .outputOptions(['-c', 'copy', '-movflags', '+faststart']);
+          command.input(listPath).inputOptions(['-f', 'concat', '-safe', '0']);
+
+          const hasAudio = Boolean(probedClips[0]?.hasAudio);
+          if (hasAudio) {
+            const audioFilters: string[] = [];
+            const aLabels: string[] = [];
+            for (let i = 0; i < tempFiles.length; i++) {
+              command.input(tempFiles[i]);
+              const inputIdx = i + 1;
+              const dur = probedClips[i]?.duration || 0;
+              const trimPad = dur > 0 ? `,apad=whole_dur=${dur.toFixed(3)},atrim=0:${dur.toFixed(3)},asetpts=PTS-STARTPTS` : '';
+              audioFilters.push(
+                `[${inputIdx}:a]aresample=48000:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo${trimPad}[fa${i}]`
+              );
+              aLabels.push(`[fa${i}]`);
+            }
+            audioFilters.push(`${aLabels.join('')}concat=n=${tempFiles.length}:v=0:a=1[outa]`);
+            command
+              .complexFilter(audioFilters)
+              .outputOptions([
+                '-map', '0:v',
+                '-map', '[outa]',
+                '-c:v', 'copy',
+                '-c:a', 'aac',
+                '-ar', '48000',
+                '-b:a', '192k',
+                '-movflags', '+faststart',
+              ]);
+          } else {
+            command.outputOptions(['-map', '0:v', '-an', '-c:v', 'copy', '-movflags', '+faststart']);
+          }
         } else {
           const complexFilters: string[] = [];
           const concatInputs: string[] = [];

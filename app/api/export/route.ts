@@ -897,7 +897,8 @@ export async function POST(req: NextRequest) {
 
           complexFilters.push(`${sfxSpeedChain}volume=${originalSfxVolume.toFixed(3)}[orig_sfx_vol]`);
           if (hasAudibleMixedTrack) {
-            complexFilters.push(`[${sfxAudioIndex}:a]asplit[tts_main][tts_sc]`);
+            complexFilters.push(`[${sfxAudioIndex}:a]asplit[tts_main][tts_sc_raw]`);
+            complexFilters.push(`[tts_sc_raw]apad[tts_sc]`);
             complexFilters.push(`[orig_sfx_vol][tts_sc]sidechaincompress=threshold=0.04:ratio=2.8:attack=25:release=300[orig_sfx_ducked]`);
             complexFilters.push(`[tts_main][orig_sfx_ducked]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0${nextA}`);
             currentA = nextA;
