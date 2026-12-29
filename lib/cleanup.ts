@@ -43,7 +43,7 @@ export async function cleanupOldFiles(
         if (file.startsWith('.')) continue;
 
         const filePath = join(key, file);
-        const fileMaxAgeMs = file.endsWith('-tts.mp3') ? ttsMaxAgeMs : defaultMaxAgeMs;
+        const fileMaxAgeMs = (file.endsWith('-tts.mp3') || file.endsWith('-novocals.mp3')) ? ttsMaxAgeMs : defaultMaxAgeMs;
 
         try {
           const stats = await stat(filePath);

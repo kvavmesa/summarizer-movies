@@ -295,67 +295,73 @@ export default function SubtitleEditor() {
         }
       }
 
-      for (let i = 0; i < subsToProcess.length; i++) {
-        const sub = subsToProcess[i];
-        if (!sub.text) continue;
+      const pendingSubs = subsToProcess.filter(
+        (sub) => Boolean(sub.text) && (!sub.audioUrl || forceRegenerate)
+      );
+      if (pendingSubs.length === 0) return;
 
-        // Skip subtitles that already have audio generated unless forceRegenerate
-        if (sub.audioUrl && !forceRegenerate) continue;
+      const TTS_CONCURRENCY = 6;
+      let nextIdx = 0;
+      let completedCount = 0;
+      setStatusText(`Generating TTS (0/${pendingSubs.length})...`);
 
-        setStatusText(`Generating TTS (${i + 1}/${subsToProcess.length})...`);
+      const worker = async () => {
+        while (true) {
+          const myIdx = nextIdx++;
+          if (myIdx >= pendingSubs.length) break;
+          const sub = pendingSubs[myIdx];
 
-        for (let retry = 0; retry < 2; retry++) {
-          try {
-            // Send speed=1.0 to get the highest quality, natural voice from the API.
-            const speed = 1.0;
+          for (let retry = 0; retry < 2; retry++) {
+            try {
+              const res = await fetch('/api/ai/tts', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  text: sub.text,
+                  voice: sub.voice,
+                  speed: 1.0,
+                  elevenLabsApiKey: elevenLabsApiKey
+                }),
+              });
 
-            const res = await fetch('/api/ai/tts', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                text: sub.text,
-                voice: sub.voice,
-                speed: speed,
-                elevenLabsApiKey: elevenLabsApiKey
-              }),
-            });
+              const data = await res.json();
+              if (!data.success) throw new Error(data.error);
 
-            const data = await res.json();
-            if (!data.success) throw new Error(data.error);
-
-            // Fetch duration of the generated audio to allow lip-syncing
-            await new Promise((resolve) => {
-              const audio = new Audio(data.url);
-              const timer = setTimeout(() => {
-                updateSubtitle(sub.id, { audioUrl: data.url });
-                resolve(true);
-              }, 3000);
-              audio.onloadedmetadata = () => {
-                clearTimeout(timer);
-                updateSubtitle(sub.id, { audioUrl: data.url, audioDuration: audio.duration });
-                resolve(true);
-              };
-              audio.onerror = () => {
-                clearTimeout(timer);
-                updateSubtitle(sub.id, { audioUrl: data.url });
-                resolve(false);
-              };
-            });
-
-            // Brief 300ms pause between requests to prevent Microsoft Edge TTS rate limiting (429)
-            await new Promise(r => setTimeout(r, 300));
-            break;
-          } catch (err: any) {
-            console.warn(`TTS attempt ${retry + 1} for "${sub.text}": ${err.message}`);
-            if (retry === 0) {
-              setStatusText(`Rate limited. Retrying in 1.5s (${i + 1}/${subsToProcess.length})...`);
-              await new Promise(r => setTimeout(r, 1500));
-            } else {
-              console.warn(`Skipping TTS for subtitle "${sub.text}": ${err.message}`);
+              await new Promise((resolve) => {
+                const audio = new Audio(data.url);
+                const timer = setTimeout(() => {
+                  updateSubtitle(sub.id, { audioUrl: data.url });
+                  resolve(true);
+                }, 1500);
+                audio.onloadedmetadata = () => {
+                  clearTimeout(timer);
+                  updateSubtitle(sub.id, { audioUrl: data.url, audioDuration: audio.duration });
+                  resolve(true);
+                };
+                audio.onerror = () => {
+                  clearTimeout(timer);
+                  updateSubtitle(sub.id, { audioUrl: data.url });
+                  resolve(false);
+                };
+              });
+              break;
+            } catch (err: any) {
+              console.warn(`TTS attempt ${retry + 1} for "${sub.text}": ${err.message}`);
+              if (retry === 0) {
+                await new Promise(r => setTimeout(r, 1000));
+              } else {
+                console.warn(`Skipping TTS for subtitle "${sub.text}": ${err.message}`);
+              }
             }
           }
+
+          completedCount++;
+          setStatusText(`Generating TTS (${completedCount}/${pendingSubs.length})...`);
         }
-      }
+      };
+
+      const workerCount = Math.min(TTS_CONCURRENCY, pendingSubs.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
     } catch (error: any) {
       console.error(error);
       alert(`Error: ${error.message}`);

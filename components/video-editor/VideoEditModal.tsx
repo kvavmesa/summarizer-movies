@@ -79,13 +79,17 @@ export default function VideoEditModal({ video, onClose, initialTab = 'trim' }: 
     if (videoRef.current) {
       if (isPlaying) {
         videoRef.current.pause();
+        setIsPlaying(false);
       } else {
         if (currentTime >= trimEnd) {
           videoRef.current.currentTime = trimStart;
         }
-        videoRef.current.play();
+        videoRef.current.play().then(() => {
+          setIsPlaying(true);
+        }).catch(() => {
+          setIsPlaying(false);
+        });
       }
-      setIsPlaying(!isPlaying);
     }
   };
 

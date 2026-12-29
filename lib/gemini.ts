@@ -9,8 +9,11 @@ import {
 export const GEMINI_CANDIDATE_MODELS = [
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
-  'gemini-3.6-flash',
   'gemini-3.5-flash',
+  'gemini-3.6-flash',
+  'gemini-3.7-flash',
+  'gemini-3.8-flash',
+  'gemini-flash-latest',
 ] as const;
 
 /**
@@ -112,7 +115,8 @@ export async function generateWithGeminiFailover(
         console.warn(`[${logTag}] Model ${modelName} encountered error (Round ${round}): ${e?.message || e}`);
 
         if (isRetryableGeminiError(e)) {
-          await new Promise((resolve) => setTimeout(resolve, 600));
+          const delayMs = round === 1 ? 1000 : 2200;
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
           continue;
         }
 
@@ -161,7 +165,8 @@ export async function generateJsonWithGeminiFailover<T = any>(
         );
 
         if (isParseErr || isRetryableGeminiError(e)) {
-          await new Promise((resolve) => setTimeout(resolve, 600));
+          const delayMs = round === 1 ? 1000 : 2200;
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
           continue;
         }
 

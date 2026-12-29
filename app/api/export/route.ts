@@ -238,7 +238,7 @@ async function decodeToPCM(
     });
 
     const rawBuffer = await fs.promises.readFile(tempOutPath);
-    fs.promises.unlink(tempOutPath).catch(() => {});
+    fs.promises.unlink(tempOutPath).catch(() => { });
     if (rawBuffer.length === 0) return { pcm: rawBuffer, found: true };
 
     // Align to stereo 16-bit sample boundaries without cutting off speech endings
@@ -387,6 +387,13 @@ export async function POST(req: NextRequest) {
     const bgMusicFile = formData.get('bgMusic') as File;
     const bgMusicVolumeStr = formData.get('bgMusicVolume') as string;
     const bgMusicVolume = bgMusicVolumeStr ? parseFloat(bgMusicVolumeStr) / 100 : 0.2;
+
+    const preserveOriginalSfx = formData.get('preserveOriginalSfx') === 'true';
+    const originalSfxUrlParam = (formData.get('originalSfxUrl') as string) || '';
+    const originalSfxVolumeStr = formData.get('originalSfxVolume') as string;
+    const originalSfxVolume = originalSfxVolumeStr
+      ? Math.max(0, Math.min(2.0, parseFloat(originalSfxVolumeStr)))
+      : 0.90;
 
     const bRollsJson = formData.get('bRolls') as string;
     let bRolls = bRollsJson ? JSON.parse(bRollsJson) : [];
@@ -723,13 +730,18 @@ export async function POST(req: NextRequest) {
       let foundTtsFiles = 0;
 
       if (hasTTS) {
-        // Deduplicate subtitles to prevent echoing/repeating the same script
+        // Deduplicate subtitles (exact slot OR identical text fired back-to-back within 0.8s)
         const uniqueTts = [];
         const seen = new Set();
+        const lastSeenByText = new Map<string, number>();
         for (const sub of ttsSubtitles) {
-          const key = `${sub.start}-${sub.end}-${sub.text.substring(0, 30)}`;
-          if (!seen.has(key)) {
+          const normText = String(sub.text || '').trim().replace(/\s+/g, ' ');
+          if (!normText) continue;
+          const key = `${Math.round(sub.start * 10)}-${Math.round(sub.end * 10)}-${normText}`;
+          const prevStart = lastSeenByText.get(normText);
+          if (!seen.has(key) && (prevStart === undefined || Math.abs(sub.start - prevStart) > 0.8)) {
             seen.add(key);
+            lastSeenByText.set(normText, sub.start);
             uniqueTts.push(sub);
           }
         }
@@ -752,14 +764,15 @@ export async function POST(req: NextRequest) {
               } else {
                 audioFileName = sub.audioUrl.split('/').pop() || '';
               }
-              try { audioFileName = decodeURIComponent(audioFileName); } catch {}
+              try { audioFileName = decodeURIComponent(audioFileName); } catch { }
               const audioPath = join(uploadDir, audioFileName);
 
               const visualDur = Math.max(0.4, sub.end - sub.start);
               let atempo = speechRate;
               if (syncVoice && sub.audioDuration && sub.audioDuration > 0) {
                 const requiredRate = sub.audioDuration / visualDur;
-                atempo = Math.min(Math.max(requiredRate, 0.88), 1.50);
+                // Never slow below 1.0x (prevents sluggish/drunken audio); gently speed up (up to 1.32x) only when needed
+                atempo = Math.min(Math.max(requiredRate, 1.0), 1.32);
               }
 
               const tempPcmPath = join(tempDir, `${uuid}_pcm_${clipIdx}.wav`);
@@ -771,25 +784,35 @@ export async function POST(req: NextRequest) {
           }
         }
 
+        // Smart zero-cutoff, zero-overlap scheduler:
+        // If a line finishes slightly after the next cue's start, shift the next cue cleanly (up to 1.2s)
+        // instead of chopping words mid-sentence; only crossfade if an extreme chain exceeds the 1.2s cap.
+        let lastAudioEnd = 0;
+        const MAX_QUEUE_SHIFT_SEC = 1.5;
+
         for (let clipIdx = 0; clipIdx < sortedTts.length; clipIdx++) {
           const sub = sortedTts[clipIdx];
           const decoded = decodedResults[clipIdx];
           if (decoded.found) foundTtsFiles++;
 
-          // Frame-accurate sync: Always lock audio start time to the character's lips
-          const actualStart = Math.max(0, sub.start);
-          let clipPcm = decoded.pcm;
+          const clipPcm = decoded.pcm;
+          if (clipPcm.length === 0) continue;
 
-          // Match Studio preview: stop previous dialogue cleanly right before the next cue starts (zero double-voice overlap)
-          if (clipIdx < sortedTts.length - 1 && clipPcm.length > 0) {
-            const nextStart = Math.max(0, sortedTts[clipIdx + 1].start);
-            const maxAllowedSec = nextStart - actualStart;
-            clipPcm = capClipToMaxDuration(clipPcm, maxAllowedSec);
+          const desiredStart = Math.max(0, sub.start);
+          let actualStart = desiredStart;
+          if (desiredStart < lastAudioEnd + 0.05) {
+            actualStart = Math.min(desiredStart + MAX_QUEUE_SHIFT_SEC, lastAudioEnd + 0.05);
           }
 
-          if (clipPcm.length > 0) {
-            clips.push({ pcm: clipPcm, startSec: actualStart });
+          if (actualStart < lastAudioEnd && clips.length > 0) {
+            const prev = clips[clips.length - 1];
+            const maxPrevSec = Math.max(0.05, actualStart - prev.startSec - 0.02);
+            prev.pcm = capClipToMaxDuration(prev.pcm, maxPrevSec);
           }
+
+          const clipDurSec = clipPcm.length / (CH * BPS * SR);
+          clips.push({ pcm: clipPcm, startSec: actualStart });
+          lastAudioEnd = actualStart + clipDurSec;
         }
 
         if (sortedTts.length > 0 && foundTtsFiles === 0) {
@@ -801,7 +824,7 @@ export async function POST(req: NextRequest) {
             ...downloadedBRolls.map((b: any) => b.localPath),
           ];
           for (const f of toDelete) {
-            if (f) fs.promises.unlink(f).catch(() => {});
+            if (f) fs.promises.unlink(f).catch(() => { });
           }
           if (burnLogoWatermark && activeWatermarkPath.startsWith(tempDir)) {
             fs.promises.unlink(activeWatermarkPath).catch(() => { });
@@ -837,19 +860,72 @@ export async function POST(req: NextRequest) {
       sfxAudioIndex = mixedInputIndex;
     }
 
+    let originalSfxPath = '';
+    if (preserveOriginalSfx && originalSfxUrlParam) {
+      const cleanRel = originalSfxUrlParam.replace(/^\/+/, '');
+      const candidatePath = resolve(process.cwd(), 'public', cleanRel);
+      const allowedRoot = resolve(uploadDir) + sep;
+      if (candidatePath.startsWith(allowedRoot) && fs.existsSync(candidatePath)) {
+        originalSfxPath = candidatePath;
+      }
+    }
+
     let currentA = `[0:a]`;
 
     if (sfxAudioIndex !== -1) {
       const nextA = `[a${++filterIndex}]`;
       if (hasTTS) {
-        // As requested: Do NOT include original video sound, only the generated TTS/SFX
-        currentA = `[${sfxAudioIndex}:a]`;
+        if (originalSfxPath) {
+          // Preserve AI-separated original SFX/BGM (vocals removed) and smoothly duck while Khmer TTS speaks
+          const sfxInputOpts: string[] = [];
+          if (trimStart > 0) sfxInputOpts.push('-ss', String(trimStart));
+          if (trimEnd > 0 && trimEnd > trimStart) sfxInputOpts.push('-t', String(trimEnd - trimStart));
+          command = command.input(originalSfxPath);
+          if (sfxInputOpts.length > 0) command = command.inputOptions(sfxInputOpts);
+          const origSfxInputIndex = inputIndex++;
+
+          let sfxSpeedChain = `[${origSfxInputIndex}:a]`;
+          if (Math.abs(videoSpeed - 1.0) > 0.01) {
+            const speedParts: string[] = [];
+            let rem = videoSpeed;
+            while (rem > 2.0) { speedParts.push('atempo=2.0'); rem /= 2.0; }
+            while (rem < 0.5) { speedParts.push('atempo=0.5'); rem /= 0.5; }
+            speedParts.push(`atempo=${rem.toFixed(4)}`);
+            complexFilters.push(`${sfxSpeedChain}${speedParts.join(',')}[orig_sfx_spd]`);
+            sfxSpeedChain = '[orig_sfx_spd]';
+          }
+
+          complexFilters.push(`${sfxSpeedChain}volume=${originalSfxVolume.toFixed(3)}[orig_sfx_vol]`);
+          if (hasAudibleMixedTrack) {
+            complexFilters.push(`[${sfxAudioIndex}:a]asplit[tts_main][tts_sc]`);
+            complexFilters.push(`[orig_sfx_vol][tts_sc]sidechaincompress=threshold=0.04:ratio=2.8:attack=25:release=300[orig_sfx_ducked]`);
+            complexFilters.push(`[tts_main][orig_sfx_ducked]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0${nextA}`);
+            currentA = nextA;
+          } else {
+            currentA = '[orig_sfx_vol]';
+          }
+          hasAudibleMixedTrack = true;
+        } else {
+          // Default: Do NOT include original video sound, only the generated TTS/SFX
+          currentA = `[${sfxAudioIndex}:a]`;
+        }
       } else {
         // Mix original audio with SFX without lowering volume
         complexFilters.push(`${currentA}[${sfxAudioIndex}:a]amix=inputs=2:duration=first:dropout_transition=2:normalize=0${nextA}`);
         currentA = nextA;
         hasAudibleMixedTrack = true;
       }
+    } else if (originalSfxPath) {
+      const sfxInputOpts: string[] = [];
+      if (trimStart > 0) sfxInputOpts.push('-ss', String(trimStart));
+      if (trimEnd > 0 && trimEnd > trimStart) sfxInputOpts.push('-t', String(trimEnd - trimStart));
+      command = command.input(originalSfxPath);
+      if (sfxInputOpts.length > 0) command = command.inputOptions(sfxInputOpts);
+      const origSfxInputIndex = inputIndex++;
+      const nextA = `[a${++filterIndex}]`;
+      complexFilters.push(`[${origSfxInputIndex}:a]volume=${originalSfxVolume.toFixed(3)}${nextA}`);
+      currentA = nextA;
+      hasAudibleMixedTrack = true;
     }
 
     if (bgMusicPath) {
@@ -867,7 +943,7 @@ export async function POST(req: NextRequest) {
     if (currentA !== '[0:a]') {
       // TTS clips are already studio-mastered in /api/ai/tts (-16 LUFS, EQ, compressor).
       // Avoid running loudnorm a second time (which pumps volume across silent gaps); only apply a peak safety limiter when mixing BG music or SFX.
-      if (hasAudibleMixedTrack && (bgMusicPath || (!hasTTS && hasSFX))) {
+      if (hasAudibleMixedTrack && (bgMusicPath || originalSfxPath || (!hasTTS && hasSFX))) {
         const masteredA = `[a${++filterIndex}]`;
         complexFilters.push(`${currentA}alimiter=limit=0.95:attack=5:release=50${masteredA}`);
         currentA = masteredA;

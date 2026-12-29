@@ -18,6 +18,8 @@ export default function VideoPlayer() {
     aspectRatio,
     bgMusicUrl,
     bgMusicVolume,
+    preserveOriginalSfx,
+    originalSfxVolume,
     animatedSubtitles,
     bRolls,
     videoBackground,
@@ -43,6 +45,7 @@ export default function VideoPlayer() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const bgVideoRef = useRef<HTMLVideoElement>(null);
   const bgAudioRef = useRef<HTMLAudioElement>(null);
+  const sfxAudioRef = useRef<HTMLAudioElement>(null);
   const pendingSeekRef = useRef<number | null>(null);
 
   // Map of subtitle ID → pre-loaded HTMLAudioElement
@@ -99,6 +102,14 @@ export default function VideoPlayer() {
     }
   }, [bgMusicVolume, bgMusicUrl]);
 
+  // Sync vocal-removed original SFX audio volume
+  useEffect(() => {
+    if (sfxAudioRef.current) {
+      const baseVol = Math.min(1, (originalSfxVolume / 100) * volume);
+      sfxAudioRef.current.volume = baseVol;
+    }
+  }, [originalSfxVolume, volume, preserveOriginalSfx]);
+
   const stopAllAudio = () => {
     pendingAudioSubRef.current = null;
     Object.values(audioRefs.current).forEach(a => {
@@ -146,11 +157,13 @@ export default function VideoPlayer() {
       e.currentTarget.currentTime = pendingSeekRef.current;
       if (bgVideoRef.current) bgVideoRef.current.currentTime = pendingSeekRef.current;
       if (bgAudioRef.current) bgAudioRef.current.currentTime = pendingSeekRef.current;
+      if (sfxAudioRef.current) sfxAudioRef.current.currentTime = pendingSeekRef.current;
       pendingSeekRef.current = null;
     } else if (ts > 0 && e.currentTarget.currentTime < ts) {
       e.currentTarget.currentTime = ts;
       if (bgVideoRef.current) bgVideoRef.current.currentTime = ts;
       if (bgAudioRef.current) bgAudioRef.current.currentTime = ts;
+      if (sfxAudioRef.current) sfxAudioRef.current.currentTime = ts;
     }
     setVideoDimensions({
       w: e.currentTarget.videoWidth,
@@ -187,6 +200,8 @@ export default function VideoPlayer() {
 
     const globalTime = computeGlobalTime(currentIndex, e.currentTarget.currentTime);
 
+    pendingAudioSubRef.current = null;
+
     // Mark any subtitles that ended before this seek time as already played
     // so they don't get queued up and rapid-fired
     subtitles.forEach(s => {
@@ -208,20 +223,50 @@ export default function VideoPlayer() {
     }
 
     if (audio && isPlayingRef.current) {
+      // Guarantee two subtitle voices never overlap simultaneously in Studio preview
+      if (playingAudioRef.current && playingAudioRef.current !== audio) {
+        playingAudioRef.current.onended = null;
+        playingAudioRef.current.pause();
+        playingAudioRef.current.currentTime = 0;
+      }
+
       audio.volume = volume;
       audio.currentTime = 0;
 
+      const knownAudioDur =
+        sub.audioDuration ||
+        (isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0);
+
       let rate = speechRate;
-      if (syncVoice && sub.audioDuration) {
+      if (syncVoice && knownAudioDur > 0) {
         const visualDur = Math.max(0.4, sub.end - sub.start);
-        // Calculate exact speed so speech finishes precisely with the character's mouth
-        const requiredRate = sub.audioDuration / visualDur;
-        rate = Math.min(Math.max(requiredRate, 0.88), 1.50);
+        // Never slow below 1.0x (avoids sluggishness); gently speed up (up to 1.32x) only when needed
+        const requiredRate = knownAudioDur / visualDur;
+        rate = Math.min(Math.max(requiredRate, 1.0), 1.32);
       }
       audio.playbackRate = rate;
 
+      playedAudioIdsRef.current.add(sub.id);
       activeAudioIdRef.current = sub.id;
       playingAudioRef.current = audio;
+
+      audio.onended = () => {
+        if (playingAudioRef.current === audio) {
+          playingAudioRef.current = null;
+          activeAudioIdRef.current = null;
+        }
+        const queued = pendingAudioSubRef.current;
+        pendingAudioSubRef.current = null;
+        if (queued && isPlayingRef.current && !playedAudioIdsRef.current.has(queued.id)) {
+          const curGlobalTime = videoRef.current
+            ? computeGlobalTime(currentIndex, videoRef.current.currentTime)
+            : lastGlobalTimeRef.current;
+          // Only start queued line if video hasn't moved far past its window (matches export MAX_QUEUE_SHIFT_SEC)
+          if (curGlobalTime <= queued.end + 1.5) {
+            playSubtitle(queued);
+          }
+        }
+      };
 
       audio.play().catch(e => {
         if (e.name === 'NotAllowedError') {
@@ -239,19 +284,38 @@ export default function VideoPlayer() {
     if (!videoRef.current) return;
     const globalTime = computeGlobalTime(currentIndex, videoRef.current.currentTime);
 
-    // Find the subtitle that should be speaking right now on this exact video frame
+    // If timeline jumped backward (e.g., replay or loop), allow upcoming subtitles to play again
+    if (globalTime + 0.35 < lastGlobalTimeRef.current) {
+      subtitles.forEach(s => {
+        if (s.start >= globalTime - 0.1) {
+          playedAudioIdsRef.current.delete(s.id);
+        }
+      });
+    }
+    lastGlobalTimeRef.current = globalTime;
+
+    // Find an unplayed subtitle for this exact video frame (prevents re-triggering on long slots after audio ends)
     const activeSub = subtitles.find(
-      s => globalTime >= s.start && globalTime <= s.end && s.audioUrl
+      s =>
+        globalTime >= s.start &&
+        globalTime <= s.end &&
+        s.audioUrl &&
+        !playedAudioIdsRef.current.has(s.id)
     );
 
     if (activeSub) {
       if (activeAudioIdRef.current !== activeSub.id) {
-        // Character opens mouth! Start speaking on the exact video frame without lag
-        if (playingAudioRef.current && playingAudioRef.current !== audioRefs.current[activeSub.id]) {
-          playingAudioRef.current.pause();
-          playingAudioRef.current.currentTime = 0;
-          playingAudioRef.current = null;
+        // Never cut off a sentence mid-word; queue next cue to start cleanly right when current finishes
+        if (
+          playingAudioRef.current &&
+          !playingAudioRef.current.ended &&
+          !playingAudioRef.current.paused &&
+          playingAudioRef.current !== audioRefs.current[activeSub.id]
+        ) {
+          pendingAudioSubRef.current = activeSub;
+          return;
         }
+        pendingAudioSubRef.current = null;
         playSubtitle(activeSub);
       }
     } else {
@@ -263,6 +327,17 @@ export default function VideoPlayer() {
         playingAudioRef.current = null;
         activeAudioIdRef.current = null;
       }
+    }
+
+    // Gently duck vocal-removed original SFX while Khmer speech is active in Studio preview
+    if (sfxAudioRef.current && preserveOriginalSfx) {
+      const isKhmerSpeaking = Boolean(
+        playingAudioRef.current &&
+        !playingAudioRef.current.paused &&
+        !playingAudioRef.current.ended
+      );
+      const baseVol = Math.min(1, (originalSfxVolume / 100) * volume);
+      sfxAudioRef.current.volume = isKhmerSpeaking ? baseVol * 0.6 : baseVol;
     }
   };
 
@@ -297,10 +372,19 @@ export default function VideoPlayer() {
 
     const globalTime = computeGlobalTime(currentIndex, time);
 
-    // Sync BG video
+    // Sync BG video & vocal-removed SFX audio
     if (bgVideoRef.current) {
       if (Math.abs(bgVideoRef.current.currentTime - time) > 0.3) {
         bgVideoRef.current.currentTime = time;
+      }
+    }
+    if (sfxAudioRef.current && preserveOriginalSfx) {
+      if (Math.abs(sfxAudioRef.current.currentTime - time) > 0.25) {
+        sfxAudioRef.current.currentTime = time;
+      }
+      const spd = currentVideo?.speed || 1.0;
+      if (sfxAudioRef.current.playbackRate !== spd) {
+        sfxAudioRef.current.playbackRate = spd;
       }
     }
 
@@ -309,10 +393,12 @@ export default function VideoPlayer() {
   };
 
   const handleEnded = () => {
+    pendingAudioSubRef.current = null;
     stopAllAudio();
     if (currentIndex < playlist.length - 1) {
       setCurrentIndex(currentIndex + 1);
     } else {
+      playedAudioIdsRef.current.clear();
       setIsPlaying(false);
     }
   };
@@ -324,13 +410,26 @@ export default function VideoPlayer() {
       videoRef.current.pause();
       if (bgVideoRef.current) bgVideoRef.current.pause();
       if (bgAudioRef.current) bgAudioRef.current.pause();
+      if (sfxAudioRef.current) sfxAudioRef.current.pause();
       if (playingAudioRef.current && !playingAudioRef.current.paused) {
         playingAudioRef.current.pause();
       }
+      setIsPlaying(false);
     } else {
-      videoRef.current.play();
+      videoRef.current.play().then(() => {
+        setIsPlaying(true);
+      }).catch(e => {
+        if (e?.name !== 'AbortError' && e?.name !== 'NotSupportedError') {
+          console.warn('Video playback failed:', e);
+        }
+        setIsPlaying(false);
+      });
       if (bgVideoRef.current) bgVideoRef.current.play().catch(() => { });
       if (bgAudioRef.current) bgAudioRef.current.play().catch(() => { });
+      if (sfxAudioRef.current && preserveOriginalSfx) {
+        sfxAudioRef.current.currentTime = videoRef.current.currentTime;
+        sfxAudioRef.current.play().catch(() => { });
+      }
       // Resume current audio if there is one and it's paused mid-clip
       if (
         playingAudioRef.current &&
@@ -338,11 +437,10 @@ export default function VideoPlayer() {
         !playingAudioRef.current.ended
       ) {
         playingAudioRef.current.play().catch(e => {
-          if (e.name !== 'AbortError' && e.name !== 'NotSupportedError') console.error(e);
+          if (e.name !== 'AbortError' && e.name !== 'NotSupportedError') console.warn(e);
         });
       }
     }
-    setIsPlaying(!isPlaying);
   };
 
   const totalDuration = playlist.reduce((sum, v) => sum + getClipDuration(v), 0);
@@ -472,10 +570,15 @@ export default function VideoPlayer() {
                 key={currentVideo.id}
                 src={currentVideo.url}
                 autoPlay
-                muted={hasTTS}
+                muted={hasTTS || preserveOriginalSfx}
                 onEnded={handleEnded}
                 onTimeUpdate={handleTimeUpdate}
-                onSeeking={handleSeeking}
+                onSeeking={(e) => {
+                  handleSeeking(e);
+                  if (sfxAudioRef.current && videoRef.current) {
+                    sfxAudioRef.current.currentTime = videoRef.current.currentTime;
+                  }
+                }}
                 onLoadedMetadata={(e) => {
                   handleMainVideoLoaded(e);
                   if (currentVideo.speed) e.currentTarget.playbackRate = currentVideo.speed;
@@ -486,6 +589,10 @@ export default function VideoPlayer() {
                     videoRef.current.playbackRate = currentVideo.speed;
                   }
                   bgVideoRef.current?.play().catch(() => { });
+                  if (sfxAudioRef.current && preserveOriginalSfx) {
+                    if (videoRef.current) sfxAudioRef.current.currentTime = videoRef.current.currentTime;
+                    sfxAudioRef.current.play().catch(() => { });
+                  }
                   if (playingAudioRef.current && playingAudioRef.current.paused && !playingAudioRef.current.ended) {
                     playingAudioRef.current.play().catch(() => { });
                   }
@@ -493,6 +600,7 @@ export default function VideoPlayer() {
                 onPause={() => {
                   setIsPlaying(false);
                   bgVideoRef.current?.pause();
+                  sfxAudioRef.current?.pause();
                   if (playingAudioRef.current && !playingAudioRef.current.paused) {
                     playingAudioRef.current.pause();
                   }
@@ -588,6 +696,25 @@ export default function VideoPlayer() {
                   ref={bgAudioRef}
                   src={bgMusicUrl}
                   loop
+                />
+              )}
+              {/* Vocal-Removed Original SFX / Background Audio Element */}
+              {preserveOriginalSfx && currentVideo.noVocalsUrl && (
+                <audio
+                  ref={sfxAudioRef}
+                  src={currentVideo.noVocalsUrl}
+                  preload="auto"
+                  onLoadedMetadata={(e) => {
+                    const el = e.currentTarget;
+                    el.volume = Math.min(1, (originalSfxVolume / 100) * volume);
+                    el.playbackRate = currentVideo.speed || 1.0;
+                    if (videoRef.current) {
+                      el.currentTime = videoRef.current.currentTime;
+                      if (!videoRef.current.paused) {
+                        el.play().catch(() => { });
+                      }
+                    }
+                  }}
                 />
               )}
             </div>

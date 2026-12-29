@@ -17,11 +17,14 @@ export default function MediaLibrary() {
     addVideo,
     removeVideos,
     duplicateVideo,
+    updateVideo,
     subtitles,
     subtitleStyle,
     exportMode,
     setExportMode,
     syncVoice,
+    preserveOriginalSfx,
+    originalSfxVolume,
     exportDirHandle,
     setExportDirHandle,
     durations,
@@ -124,31 +127,51 @@ export default function MediaLibrary() {
       return `${d.getFullYear()}${(d.getMonth() + 1).toString().padStart(2, '0')}${d.getDate().toString().padStart(2, '0')}_${d.getHours().toString().padStart(2, '0')}${d.getMinutes().toString().padStart(2, '0')}${d.getSeconds().toString().padStart(2, '0')}`;
     };
 
-    const saveFile = async (fileUrl: string, name: string) => {
+    const saveFile = async (
+      fileUrl: string,
+      name: string
+    ): Promise<'directory' | 'fallback_quota' | 'download'> => {
       const timestamp = getTimestamp();
       const cleanName = name.replace(/\.mp4$/i, '');
       const finalFileName = `exported_${cleanName}_${timestamp}.mp4`;
+      let fallbackReason: 'fallback_quota' | 'download' = 'download';
 
-      try {
-        if (activeDirHandle) {
+      if (activeDirHandle) {
+        let writable: any = null;
+        try {
           const res = await fetch(fileUrl);
-          const blob = await res.blob();
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const fileHandle = await activeDirHandle.getFileHandle(finalFileName, { create: true });
-          const writable = await fileHandle.createWritable();
-          await writable.write(blob);
-          await writable.close();
-          return true;
+          writable = await fileHandle.createWritable();
+          if (res.body) {
+            await res.body.pipeTo(writable);
+          } else {
+            const blob = await res.blob();
+            await writable.write(blob);
+            await writable.close();
+          }
+          return 'directory';
+        } catch (e: any) {
+          if (writable) {
+            await writable.abort().catch(() => { });
+          }
+          await activeDirHandle.removeEntry(finalFileName).catch(() => { });
+          if (e?.name === 'QuotaExceededError') {
+            // Selected folder's drive is out of space or exceeded browser storage quota; clear handle so next export can pick another folder (e.g. C:\)
+            fallbackReason = 'fallback_quota';
+            setExportDirHandle(null);
+            activeDirHandle = null;
+          }
         }
-      } catch (e) {
-        console.error("Failed to write to directory", e);
       }
+
       const a = document.createElement('a');
       a.href = fileUrl;
       a.download = finalFileName;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      return true;
+      return fallbackReason;
     };
 
     const readNdjsonStream = async (
@@ -211,6 +234,61 @@ export default function MediaLibrary() {
     };
 
     try {
+      const resolveNoVocalsUrl = async (
+        target: { id?: string; file?: File; name?: string; videoUrl?: string; noVocalsUrl?: string },
+        onPct?: (pct: number) => void
+      ): Promise<string> => {
+        if (!preserveOriginalSfx) return '';
+        if (target.noVocalsUrl !== undefined) return target.noVocalsUrl;
+        const sepForm = new FormData();
+        if (target.videoUrl) {
+          sepForm.append('videoUrl', target.videoUrl);
+        } else if (target.file) {
+          sepForm.append('video', target.file, target.name || 'video.mp4');
+        } else {
+          return '';
+        }
+        const sepRes = await fetch('/api/audio/separate?stream=1', { method: 'POST', body: sepForm });
+        if (!sepRes.ok) {
+          throw new Error(`AI vocal removal failed (HTTP ${sepRes.status})`);
+        }
+        const ct = sepRes.headers.get('content-type') || '';
+        let url = '';
+        if (ct.includes('application/x-ndjson') && sepRes.body) {
+          const reader = sepRes.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          const parseLine = (line: string) => {
+            const trimmed = line.trim();
+            if (!trimmed) return;
+            let data: any;
+            try { data = JSON.parse(trimmed); } catch { return; }
+            if (data.type === 'progress') onPct?.(data.percent || 0);
+            else if (data.type === 'done') url = data.audioUrl || '';
+            else if (data.type === 'error') throw new Error(data.message || 'AI vocal removal failed');
+          };
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+            for (const l of lines) parseLine(l);
+          }
+          if (buffer.trim()) parseLine(buffer);
+        } else {
+          const sepData = await sepRes.json().catch(() => ({}));
+          if (!sepData?.success) {
+            throw new Error(sepData?.error || 'AI vocal removal failed');
+          }
+          url = sepData.audioUrl || '';
+        }
+        if (target.id) {
+          updateVideo(target.id, { noVocalsUrl: url });
+        }
+        return url;
+      };
+
       if (exportMode === 'separate' && playlist.length > 1) {
         // Batch export one by one
         let accumulatedDuration = 0;
@@ -243,6 +321,12 @@ export default function MediaLibrary() {
           formData.append('burnLogoWatermark', burnLogoWatermark.toString());
           formData.append('syncVoice', syncVoice.toString());
           formData.append('speechRate', speechRate.toString());
+          if (preserveOriginalSfx) {
+            const sfxUrl = await resolveNoVocalsUrl(video);
+            formData.append('preserveOriginalSfx', 'true');
+            formData.append('originalSfxVolume', (originalSfxVolume / 100).toString());
+            if (sfxUrl) formData.append('originalSfxUrl', sfxUrl);
+          }
           formData.append('aspectRatio', aspectRatio);
           formData.append('videoBgType', videoBackground.type);
           formData.append('videoBgColor', videoBackground.color);
@@ -301,11 +385,27 @@ export default function MediaLibrary() {
           const finalMergeUrl = await readNdjsonStream(
             mergeRes,
             'Merge failed',
-            (percent) => setExportProgress(percent / 2)
+            (percent) => setExportProgress(preserveOriginalSfx ? Math.round(percent * 0.35) : percent / 2)
           );
           formData.append('videoUrl', finalMergeUrl);
+          if (preserveOriginalSfx) {
+            setExportProgress(42);
+            const mergedSfxUrl = await resolveNoVocalsUrl({ videoUrl: finalMergeUrl });
+            formData.append('preserveOriginalSfx', 'true');
+            formData.append('originalSfxVolume', (originalSfxVolume / 100).toString());
+            if (mergedSfxUrl) formData.append('originalSfxUrl', mergedSfxUrl);
+            setExportProgress(50);
+          }
         } else {
           formData.append('video', playlist[0].file!, exportName);
+          if (preserveOriginalSfx) {
+            setExportProgress(15);
+            const singleSfxUrl = await resolveNoVocalsUrl(playlist[0]);
+            formData.append('preserveOriginalSfx', 'true');
+            formData.append('originalSfxVolume', (originalSfxVolume / 100).toString());
+            if (singleSfxUrl) formData.append('originalSfxUrl', singleSfxUrl);
+            setExportProgress(25);
+          }
         }
         if (playlist.length === 1) {
           const video = playlist[0];
@@ -353,8 +453,12 @@ export default function MediaLibrary() {
           'Export failed',
           (percent) => setExportProgress(playlist.length > 1 ? 50 + percent / 2 : percent)
         );
-        await saveFile(finalUrl, exportName);
-        alert("Video saved successfully!");
+        const saveOutcome = await saveFile(finalUrl, exportName);
+        if (saveOutcome === 'fallback_quota') {
+          alert("ថតដែលបានជ្រើសមិនគ្រប់ទំហំផ្ទុក (Drive ពេញ / Storage Quota)! ប្រព័ន្ធបានទាញយកវីដេអូទៅកាន់ Downloads ជំនួសវិញហើយ។\n\nសូមជ្រើសថតនៅលើ Drive ដែលនៅសល់ទំហំទំនេរច្រើន (ឧ. C:\\) នៅលើកក្រោយ។");
+        } else {
+          alert("Video saved successfully!");
+        }
       }
     } catch (error: any) {
       console.error("Export Error:", error);

@@ -17,6 +17,7 @@ export type VideoFile = {
   rotation?: number;       // 0, 90, 180, 270 default 0
   speed?: number;          // 1.0 default
   volume?: number;         // 100 default
+  noVocalsUrl?: string;    // AI-separated instrumental/SFX audio (original vocals removed)
 };
 
 export type VideoBackgroundType = 'blur' | 'color' | 'gradient';
@@ -109,6 +110,10 @@ type VideoEditorContextType = {
   setElevenLabsApiKey: (val: string) => void;
   syncVoice: boolean;
   setSyncVoice: React.Dispatch<React.SetStateAction<boolean>>;
+  preserveOriginalSfx: boolean;
+  setPreserveOriginalSfx: React.Dispatch<React.SetStateAction<boolean>>;
+  originalSfxVolume: number;
+  setOriginalSfxVolume: React.Dispatch<React.SetStateAction<number>>;
   geminiApiKey: string;
   setGeminiApiKey: (val: string) => void;
   gladiaApiKey: string;
@@ -163,7 +168,9 @@ export function VideoEditorProvider({ children }: { children: ReactNode }) {
   const [bgMusicVolume, setBgMusicVolume] = useState<number>(20);
   const [bRolls, setBRolls] = useState<BRoll[]>([]);
   const [speechRate, setSpeechRate] = useState<number>(1.0);
-  const [syncVoice, setSyncVoice] = useState<boolean>(false);
+  const [syncVoice, setSyncVoice] = useState<boolean>(true);
+  const [preserveOriginalSfx, setPreserveOriginalSfx] = useState<boolean>(true);
+  const [originalSfxVolume, setOriginalSfxVolume] = useState<number>(90);
   const [videoBackground, setVideoBackground] = useState<VideoBackgroundConfig>({
     type: 'color',
     color: '#000000',
@@ -233,7 +240,7 @@ export function VideoEditorProvider({ children }: { children: ReactNode }) {
       return newVideos;
     });
   };
-  
+
   const removeVideos = (ids: string[]) => {
     setVideos(prev => {
       const newVideos = prev.filter(v => !ids.includes(v.id));
@@ -300,6 +307,10 @@ export function VideoEditorProvider({ children }: { children: ReactNode }) {
         setBurnLogoWatermark,
         syncVoice,
         setSyncVoice,
+        preserveOriginalSfx,
+        setPreserveOriginalSfx,
+        originalSfxVolume,
+        setOriginalSfxVolume,
         elevenLabsApiKey,
         setElevenLabsApiKey: (val: string) => {
           setElevenLabsApiKey(val);

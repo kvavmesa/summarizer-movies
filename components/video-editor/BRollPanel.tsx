@@ -14,13 +14,13 @@ export default function BRollPanel() {
       setErrorMsg('Please transcribe the video first.');
       return;
     }
-    
+
     // Check if we have duration
     const videoDuration = activeVideoId ? durations[activeVideoId] : 0;
-    
+
     setIsGenerating(true);
     setErrorMsg('');
-    
+
     try {
       const res = await fetch('/api/ai/broll', {
         method: 'POST',
@@ -32,12 +32,12 @@ export default function BRollPanel() {
           videoDuration
         })
       });
-      
+
       const data = await res.json();
       if (!data.success) {
         throw new Error(data.error);
       }
-      
+
       setBRolls(data.bRolls);
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to generate B-Rolls');
@@ -84,7 +84,7 @@ export default function BRollPanel() {
           bRolls.map(broll => (
             <div key={broll.id} className="bg-black/40 border border-white/10 rounded-lg p-3 flex gap-3 group relative overflow-hidden">
               <div className="w-24 h-16 bg-black rounded shrink-0 relative overflow-hidden">
-                <video src={broll.mediaUrl} className="w-full h-full object-cover" muted loop playsInline onMouseEnter={(e) => e.currentTarget.play()} onMouseLeave={(e) => e.currentTarget.pause()} />
+                <video src={broll.mediaUrl} className="w-full h-full object-cover" muted loop playsInline onMouseEnter={(e) => e.currentTarget.play().catch(() => { })} onMouseLeave={(e) => e.currentTarget.pause()} />
               </div>
               <div className="flex-1 flex flex-col justify-center min-w-0">
                 <div className="text-white text-sm font-medium truncate" title={broll.keyword}>
@@ -94,7 +94,7 @@ export default function BRollPanel() {
                   {broll.start.toFixed(1)}s - {broll.end.toFixed(1)}s
                 </div>
               </div>
-              <button 
+              <button
                 onClick={() => removeBRoll(broll.id)}
                 className="absolute top-2 right-2 p-1.5 bg-red-500/10 text-red-400 rounded-md opacity-0 group-hover:opacity-100 transition-opacity hover:bg-red-500/20"
                 title="Remove B-Roll"

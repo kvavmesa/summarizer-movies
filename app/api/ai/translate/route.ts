@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { Schema, SchemaType } from '@google/generative-ai';
+import OpenAI from 'openai';
 import { checkCreditsAndSubscription, deductCredits } from '@/lib/auth-guard';
 import { generateJsonWithGeminiFailover, resolveApiKey } from '@/lib/gemini';
 
-const CHUNK_SIZE = 30;
-const MIN_SPLIT_SIZE = 10;
+const CHUNK_SIZE = 20;
+const MIN_SPLIT_SIZE = 8;
 const CONCURRENCY = 2;
 
 const TRANSLATE_SYSTEM_INSTRUCTION = `You are an expert translator translating subtitles to Khmer.
@@ -36,6 +37,59 @@ type TranslatedPair = {
   id: string;
   text: string;
 };
+
+async function translateWithOpenAIFallback(
+  openaiKey: string,
+  items: CompactSubInput[],
+  prompt: string
+): Promise<TranslatedPair[]> {
+  const client = new OpenAI({ apiKey: openaiKey });
+  const completion = await client.chat.completions.create({
+    model: 'gpt-4o-mini',
+    temperature: 0.3,
+    response_format: { type: 'json_object' },
+    messages: [
+      {
+        role: 'system',
+        content: `${TRANSLATE_SYSTEM_INSTRUCTION}\nReturn a JSON object: {"items": [{"id": "...", "text": "..."}]} containing all ${items.length} items in exact order.`,
+      },
+      { role: 'user', content: prompt },
+    ],
+  });
+  const raw = completion.choices[0]?.message?.content || '{}';
+  const parsed = JSON.parse(raw);
+  const arr = Array.isArray(parsed) ? parsed : parsed?.items;
+  if (!Array.isArray(arr)) {
+    throw new Error('OpenAI fallback returned invalid JSON structure.');
+  }
+  return arr;
+}
+
+function mapTranslatedPairs(pairs: TranslatedPair[], items: CompactSubInput[]): Map<string, string> {
+  const resultMap = new Map<string, string>();
+  pairs.forEach((pair, idx) => {
+    if (!pair || typeof pair !== 'object') return;
+    const cleanText = String(pair.text ?? '')
+      // Strip accidental Thai, CJK Hanzi, Hangul, or Kana script leakage so TTS speaks pure Khmer
+      .replace(/[\u0E00-\u0E7F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]/g, '')
+      // Normalize fullwidth CJK punctuation and doubled punctuation before TTS
+      .replace(/[，、]/g, ', ')
+      .replace(/[。]/g, '។')
+      .replace(/[？]/g, '?')
+      .replace(/[！]/g, '!')
+      .replace(/,\s*([?!។])/g, '$1')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const targetId =
+      pair.id !== undefined && pair.id !== null && String(pair.id).trim() !== ''
+        ? String(pair.id)
+        : items[idx]?.id;
+    if (targetId && cleanText) {
+      resultMap.set(targetId, cleanText);
+    }
+  });
+  return resultMap;
+}
 
 async function translateChunk(
   apiKey: string,
@@ -75,29 +129,14 @@ ${JSON.stringify(items)}`;
       'array',
       `Gemini Translate ${chunkLabel}`,
       2,
-      35000
+      55000
     );
 
     if (!Array.isArray(translatedPairs)) {
       throw new Error('Gemini did not return a JSON array.');
     }
 
-    const resultMap = new Map<string, string>();
-    translatedPairs.forEach((pair, idx) => {
-      if (!pair || typeof pair !== 'object') return;
-      const cleanText = String(pair.text ?? '')
-        .replace(/[\u0E00-\u0E7F]/g, '') // Enforce zero Thai script leakage
-        .trim();
-      const targetId =
-        pair.id !== undefined && pair.id !== null && String(pair.id).trim() !== ''
-          ? String(pair.id)
-          : items[idx]?.id;
-      if (targetId && cleanText) {
-        resultMap.set(targetId, cleanText);
-      }
-    });
-
-    return resultMap;
+    return mapTranslatedPairs(translatedPairs, items);
   } catch (err) {
     // Bisect oversized chunks if a dense batch hits model JSON/token limits
     if (items.length > MIN_SPLIT_SIZE) {
@@ -106,6 +145,12 @@ ${JSON.stringify(items)}`;
       const leftMap = await translateChunk(apiKey, items.slice(0, mid), `${chunkLabel}a`);
       const rightMap = await translateChunk(apiKey, items.slice(mid), `${chunkLabel}b`);
       return new Map([...leftMap, ...rightMap]);
+    }
+    const openaiKey = resolveApiKey(undefined, process.env.OPENAI_API_KEY);
+    if (openaiKey) {
+      console.warn(`[Gemini Translate ${chunkLabel}] All Gemini candidates unavailable; falling back to OpenAI gpt-4o-mini...`);
+      const fallbackPairs = await translateWithOpenAIFallback(openaiKey, items, prompt);
+      return mapTranslatedPairs(fallbackPairs, items);
     }
     throw err;
   }
@@ -144,7 +189,7 @@ export async function POST(req: NextRequest) {
     }));
 
     const { generateHash, getCachedData, setCachedData } = await import('@/lib/cache');
-    const inputHash = generateHash(JSON.stringify(normalizedForHash) + '_translate_v14_lipsync');
+    const inputHash = generateHash(JSON.stringify(normalizedForHash) + '_translate_v15_lipsync');
     const cachedSubtitles = await getCachedData(inputHash);
 
     if (cachedSubtitles) {
